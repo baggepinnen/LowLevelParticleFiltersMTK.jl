@@ -13,7 +13,7 @@ SeeToDee = "1c904df7-48cd-41e7-921b-d889ed9a470c"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [sources]
-LowLevelParticleFilters = {url = "https://github.com/baggepinnen/LowLevelParticleFilters.jl", rev = "mukf-directions"}
+LowLevelParticleFilters = {url = "https://github.com/baggepinnen/LowLevelParticleFilters.jl", rev = "master"}
 SeeToDee = {url = "https://github.com/baggepinnen/SeeToDee.jl", rev = "main"}
 
 [compat]
