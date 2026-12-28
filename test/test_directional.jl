@@ -80,6 +80,10 @@ end
 
 sat(x) = clamp(x, -1.0, 1.0)
 @register_symbolic sat(x)
+norm2(x) = sum(abs2, x)
+@register_symbolic norm2(x::AbstractVector)
+weighted(x, q) = q[1]*x^2 + q[2]*sin(x)
+@register_symbolic weighted(x, q::AbstractVector)
 @testset "registered functions and components" begin
     @component function Spring(; name)
         pars = @parameters q1=1.0 q2=0.5
@@ -108,6 +112,17 @@ sat(x) = clamp(x, -1.0, 1.0)
     ref = forward_trajectory(get_filter(probc, UnscentedKalmanFilter), inputs, y)
     sol = forward_trajectory(get_filter(probc, DirectionalMUKF; discretization = SeeToDee.StrangSplitting), inputs, y)
     @test sol.ll ≈ ref.ll rtol = 0.02
+end
+
+@testset "array-valued parameter as an argument, repeated subexpressions" begin
+    @parameters q[1:2]=[1.0, 2.0]
+    @variables x1(t)=0 x2(t)=0 u(t)=0 w(t) y(t)
+    nested = foldl((e, _) -> weighted(e + sat(e), q)/10, 1:25; init = x1 - x2) # The number of terms is 2^25 if expanded
+    @named nestedsys = System([D(x1) ~ nested + w, D(x2) ~ u - x2, y ~ x1], t, [x1, x2, u, w, y], [q])
+    s = complete(nestedsys)
+    probn = problem(nestedsys, [s.u], [s.y], [s.w]; init = true)
+    check_structure(probn)
+    @test nonlinear_dimensions(probn).dynamics == 1
 end
 
 @testset "directions that are linearly dependent" begin
@@ -259,6 +274,14 @@ end
     @test_throws UnsupportedModelError partially_linear_model(remake(fresh; p = (; k = 1.0)))
     @test nonlinear_dimensions(fresh).dynamics == 2
     @test_throws UnsupportedModelError get_filter(problem(masses, [sys.u], [sys.y], [sys.w]; split = true, init = true), DirectionalMUKF)
+    # Elements of the state with an index that is a parameter, and functions of complete arrays
+    @parameters i::Int=2
+    @variables (r(t))[1:2]=ones(2) u(t)=0 w(t) y(t)
+    for f in (sin(r[i]) + cos(r[3-i]), norm2(r))
+        @named arr = System([D(r[1]) ~ f + w, D(r[2]) ~ u - r[2], y ~ r[1]], t, [collect(r); u; w; y], [i])
+        s = complete(arr)
+        @test_throws "function of an array" partially_linear_model(problem(arr, [s.u], [s.y], [s.w]))
+    end
     # Disturbance input in the output
     @component function Feedthrough(; name)
         vars = @variables x(t)=1 u(t)=0 w(t) y(t)

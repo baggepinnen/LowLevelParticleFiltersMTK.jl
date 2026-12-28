@@ -35,16 +35,31 @@ end
 _unwrap(e) = Symbolics.unwrap(e)
 _is_zero(e) = isequal(SymbolicUtils.unwrap_const(_unwrap(e)), 0)
 
-# Whether an expression contains any of the variables. A reference to a complete array contains its elements
-function _depends(e, variables)
-    arrays = [SymbolicUtils.arguments(v)[1] for v in variables if _is_array_element(v)]
-    SymbolicUtils.query(a -> any(v -> isequal(a, v), variables) || any(v -> isequal(a, v), arrays), _unwrap(e))
+# Whether a predicate holds for any subexpression. The result is stored for each subexpression, since they may be shared
+struct AnySubexpression{F} <: Function
+    predicate::F
+    results::Dict{Any,Bool}
+end
+AnySubexpression(predicate) = AnySubexpression(predicate, Dict{Any,Bool}())
+function (s::AnySubexpression)(e)
+    e = SymbolicUtils.unwrap_const(_unwrap(e))
+    e isa AbstractArray && return any(s, e)
+    e isa Symbolics.SymbolicT || return false
+    get!(s.results, e) do
+        s.predicate(e) || SymbolicUtils.iscall(e) && any(s, SymbolicUtils.arguments(e))
+    end
 end
 
-# A, b such that exprs = A*variables + b, or nothing if the expressions are not affine or if A contains any of the variables in excluded
-function _affine_form(exprs, variables, excluded)
+# A reference to a complete array contains its elements
+function depends_on(variables)
+    set = Set{Symbolics.SymbolicT}([variables; [SymbolicUtils.arguments(v)[1] for v in variables if _is_array_element(v)]])
+    AnySubexpression(in(set))
+end
+
+# A, b such that exprs = A*variables + b, or nothing if the expressions are not affine or if excluded(a) for any element a of A
+function _affine_form(exprs, variables, depends, excluded)
     A, b, isaffine = Symbolics.linear_expansion(_unwrap.(exprs), variables; get_linear_expander_of = v -> Symbolics.LinearExpander(v; strict = true))
-    isaffine && !any(a -> _depends(a, excluded), A) ? (Num.(A), Num.(b)) : nothing
+    isaffine && !any(excluded, A) && !any(depends, b) ? (Num.(A), Num.(b)) : nothing
 end
 
 # A list of unique expressions, and variables that represent them. The names must not coincide with those of parameters
@@ -65,50 +80,57 @@ end
 
 struct Extraction
     z::Vector{Symbolics.SymbolicT}
-    signals::Vector{Symbolics.SymbolicT} # Inputs and time
-    ζ::Definitions{Vector{Num}}          # ζ = L z, defined by the rows of L
+    depends_on_z::AnySubexpression
+    depends_on_signals::AnySubexpression # Inputs and time
+    ζ::Definitions{Vector{Num}}       # ζ = L z, defined by the rows of L
+    replaced::Dict{Symbolics.SymbolicT,Num} # Results of replace_affine!
 end
 
 """
-    row, offset, nonlinear = extract!(s::Extraction, e, excluded = s.signals, functions = nothing)
+    row, offset, nonlinear = extract!(s::Extraction, e, excluded = s.depends_on_signals, functions = nothing)
 
-Decompose `e = row'z + offset + nonlinear`, where `offset` does not depend on `z`, and `nonlinear` depends on `z` through `s.ζ` only. `row` does not contain any of the variables in `excluded`, terms with such coefficients are included in `nonlinear`. If `functions` are provided, the nonlinear terms are added to `functions`, and `nonlinear` is a linear combination of the corresponding variables.
+Decompose `e = row'z + offset + nonlinear`, where `offset` does not depend on `z`, and `nonlinear` depends on `z` through `s.ζ` only. Terms with coefficients for which `excluded` returns `true` are included in `nonlinear`. If `functions` are provided, the nonlinear terms are added to `functions`, and `nonlinear` is a linear combination of the corresponding variables.
 """
-function extract!(s::Extraction, e, excluded = s.signals, functions = nothing)
+function extract!(s::Extraction, e, excluded = s.depends_on_signals, functions = nothing)
     e = _unwrap(e)
     row = zeros(Num, length(s.z))
-    _depends(e, s.z) || return row, Num(e), Num(0)
-    affine = _affine_form([e], s.z, excluded)
+    s.depends_on_z(e) || return row, Num(e), Num(0)
+    SymbolicUtils.symtype(e) <: Number || unsupported("The model contains a function of an array that depends on the state: $e.")
+    affine = _affine_form([e], s.z, s.depends_on_z, excluded)
     affine === nothing || return vec(affine[1]), affine[2][1], Num(0)
-    SymbolicUtils.iscall(e) || unsupported("The model contains a function of the complete array $e.")
     op, args = SymbolicUtils.operation(e), SymbolicUtils.arguments(e)
     op === (+) && return reduce((a, b) -> a .+ b, [extract!(s, a, excluded, functions) for a in args])
-    k = findall(a -> _depends(a, s.z), args)
+    k = findall(s.depends_on_z, args)
     if length(k) == 1 && (op === (*) || op === (/) && k == [1])
         factor = op((i == k[1] ? 1 : Num(a) for (i, a) in enumerate(args))...)
-        _depends(factor, excluded) || return map(a -> factor .* a, extract!(s, args[k[1]], excluded, functions))
+        excluded(factor) || return map(a -> factor .* a, extract!(s, args[k[1]], excluded, functions))
     end
-    term = Num(SymbolicUtils.maketerm(typeof(e), op, [_unwrap(replace_affine!(s, a)) for a in args], nothing))
+    term = Num(SymbolicUtils.maketerm(typeof(e), op, [s.depends_on_z(a) ? _unwrap(replace_affine!(s, a)) : a for a in args], nothing))
     row, Num(0), functions === nothing ? term : variable!(functions, term)
 end
 
 # Replace the affine part of the argument of a nonlinear function by a variable ζ
 function replace_affine!(s::Extraction, e)
-    row, offset, nonlinear = extract!(s, e)
-    all(_is_zero, row) ? offset + nonlinear : offset + nonlinear + variable!(s.ζ, row)
+    get!(s.replaced, e) do
+        row, offset, nonlinear = extract!(s, e)
+        all(_is_zero, row) ? offset + nonlinear : offset + nonlinear + variable!(s.ζ, row)
+    end
 end
 
+_contains_operation(f, exprs) = any(AnySubexpression(e -> SymbolicUtils.iscall(e) && f(SymbolicUtils.operation(e))), exprs)
+
 function PartiallyLinearFunction(exprs, z, u, ps, t; input_dependent = false)
-    any(e -> SymbolicUtils.query(a -> SymbolicUtils.iscall(a) && SymbolicUtils.operation(a) isa SymbolicUtils.Operator, e), exprs) && unsupported("The model contains derivatives that have not been eliminated.")
-    s = Extraction(z, [u; t], Definitions{Vector{Num}}())
+    _contains_operation(op -> op isa SymbolicUtils.Operator, exprs) && unsupported("The model contains derivatives that have not been eliminated.")
+    _contains_operation(op -> op isa Function && nameof(op) === :safe_ldiv, exprs) && unsupported("The model contains a linear system of equations that is solved numerically.")
+    s = Extraction(z, depends_on(z), depends_on([u; t]), Definitions{Vector{Num}}(), Dict())
     functions = Definitions{Num}()
-    parts = [extract!(s, e, input_dependent ? empty(s.signals) : s.signals, functions) for e in exprs]
+    parts = [extract!(s, e, input_dependent ? Returns(false) : s.depends_on_signals, functions) for e in exprs]
     M = Num[part[1][j] for part in parts, j in eachindex(z)]
     c = Num[part[2] for part in parts]
     generate(ex, args...) = Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), force_SA = true, cse = true)[1]
     D = nothing
     if isempty(functions.variables)
-        input_matrix = _affine_form(c, u, [u; t])
+        input_matrix = _affine_form(c, u, depends_on(u), s.depends_on_signals)
         if input_matrix !== nothing && all(_is_zero, input_matrix[2])
             D = generate(input_matrix[1])
         end
@@ -116,7 +138,7 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; input_dependent = false)
         variable!(s.ζ, [Num(j == 1) for j in eachindex(z)])
         variable!(functions, Num(0))
     end
-    B, _ = _affine_form([part[3] for part in parts], _unwrap.(functions.variables), empty(s.signals))
+    B, _ = _affine_form([part[3] for part in parts], _unwrap.(functions.variables), Returns(false), Returns(false))
     L = Num[row[j] for row in s.ζ.expressions, j in eachindex(z)]
     PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables), D)
 end
@@ -163,9 +185,9 @@ function _partially_linear_model(prob, input_dependent)
     t = _unwrap(ModelingToolkit.get_iv(iosys))
     equations = Dict{Any,Any}(_unwrap(only(SymbolicUtils.arguments(_unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(iosys))
     all(xi -> haskey(equations, xi), x) || unsupported("The equations of the model are not on explicit form.")
-    rhs = _substitute_observed(iosys, [equations[xi] for xi in x])
+    rhs = [_unwrap(equations[xi]) for xi in x]
     y = _substitute_observed(iosys, prob.outputs)
-    !isempty(w) && any(e -> _depends(e, w), y) && unsupported("The outputs depend on the disturbance inputs.")
+    any(depends_on(w), y) && unsupported("The outputs depend on the disturbance inputs.")
     (; dynamics = PartiallyLinearFunction(rhs, [x; w], u, prob.ps, t; input_dependent), outputs = PartiallyLinearFunction(y, x, u, prob.ps, t))
 end
 

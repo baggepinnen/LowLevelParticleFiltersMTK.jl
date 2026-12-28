@@ -71,7 +71,7 @@ The equations are written on the form
 \dot x = A x + c(u, p, t) + B_w w + B φ(V^T x + W^T w, u, p, t)
 ```
 The arguments of ``φ`` are the largest subexpressions that are affine in the state and the disturbance inputs and occur in nonlinear functions, products or conditions. No assumption is made about the functions, and the result does not depend on the values of the state. The following applies:
-- Models with algebraic equations, outputs that depend on disturbance inputs, and problems constructed with `split = true`, are not supported and result in an `UnsupportedModelError`.
+- Models with algebraic equations or linear systems of equations that are solved numerically, functions of complete arrays that contain state variables, outputs that depend on disturbance inputs, and problems constructed with `split = true`, are not supported and result in an `UnsupportedModelError`.
 - Products of state variables and functions of inputs or time are treated as nonlinear by default, see the argument `input_dependent_A`.
 - Expressions are not simplified. A linear expression that is written as a nonlinear one, such as `(x + 1)^2 - x^2`, is treated as nonlinear.
 - Differentiation with ForwardDiff with respect to parameters that enter ``A`` is supported with the default discretization. With `SeeToDee.StrangSplitting` and `SeeToDee.ExponentialEuler`, it requires a method of `exp` for matrices of dual numbers.
