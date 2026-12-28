@@ -3,8 +3,10 @@
 # ==============================================================================
 # The dynamics are written on the form
 #     ẋ = A x + c(u, p, t) + Bw w + B φ(L*[x; w], u, p, t)
-# where A, B, Bw and L depend on parameters only. The rows of L are obtained from the maximal subexpressions that are affine in
-# [x; w] and occur inside nonlinear functions, conditions and products. The outputs are treated in the same way.
+# where A, B, Bw and L depend on parameters only. The rows of L are obtained from the largest subexpressions that are affine in [x; w] and occur inside nonlinear functions, conditions and
+# products. The outputs are treated in the same way.
+# Symbolics.semilinear_form is not used, since it expands polynomials: (x₁ - x₂)^3 depends on a single linear combination of
+# x₁ and x₂, while the expanded form depends on both
 
 """
     UnsupportedModelError(reason)
@@ -19,193 +21,104 @@ Base.showerror(io::IO, e::UnsupportedModelError) = print(io, "UnsupportedModelEr
 unsupported(reason) = throw(UnsupportedModelError(reason))
 
 # Functions (z, u, p, t) and (u, p, t) that evaluate the terms of h(z, u, p, t) = M z + c + B φ(L z, u, p, t)
-struct PartiallyLinearFunction{MT,CT,BT,LT,FT}
+struct PartiallyLinearFunction{MT,CT,BT,LT,FT,DT}
     M::MT
     c::CT
     B::BT
     L::LT
     φ::FT
-    D::Union{Nothing,Matrix{Num}} # The symbolic matrix D if c = D u, where D depends on parameters only
+    D::DT # A function if φ = 0 and c = D u, where D depends on parameters only, otherwise nothing
 end
 
 (f::PartiallyLinearFunction)(z, u, p, t) = f.M(u, p, t) * z + f.c(u, p, t) + f.B(u, p, t) * f.φ(f.L(u, p, t) * z, u, p, t)
 
-"""
-    PartiallyLinearModel
-
-The structure of the dynamics and the outputs of a [`StateEstimationProblem`](@ref), see [`partially_linear_model`](@ref).
-"""
-struct PartiallyLinearModel{F,G,DT}
-    dynamics::F
-    outputs::G
-    D::DT # Function (u, p, t) -> D if the outputs are linear, otherwise nothing
-end
-
-struct SymbolicStructure
-    variables::Dict{Any,Int}  # The variables z = [x; w] and their indices
-    signals::Set{Any}         # Inputs and time
-    parameters::Set{Any}
-    arrays::Set{Any}          # Array-valued variables with elements in any of the above
-    dependence::IdDict{Any,Symbol}
-    input_dependent_coefficients::Bool
-end
-
-const DEPENDENCE_ORDER = (constant = 0, parameters = 1, signals = 2, variables = 3)
-_max_dependence(a, b) = DEPENDENCE_ORDER[a] >= DEPENDENCE_ORDER[b] ? a : b
-
-# Whether an expression depends on z, on inputs or time, or on parameters only
-function dependence(s::SymbolicStructure, e)
-    e isa SymbolicUtils.BasicSymbolic || return :constant
-    get!(s.dependence, e) do
-        haskey(s.variables, e) && return :variables
-        e in s.signals && return :signals
-        e in s.parameters && return :parameters
-        SymbolicUtils.isconst(e) && return :constant
-        e in s.arrays && unsupported("The model contains a function of the complete array $e.")
-        SymbolicUtils.iscall(e) || unsupported("The symbol $e is neither a state variable, an input, a parameter nor time.")
-        op = SymbolicUtils.operation(e)
-        op isa SymbolicUtils.Operator && unsupported("The model contains the operator $op in the expression $e.")
-        d = op isa SymbolicUtils.BasicSymbolic ? dependence(s, op) : :constant
-        mapreduce(a -> dependence(s, a), _max_dependence, SymbolicUtils.arguments(e); init = d)
-    end
-end
-
-const ExprOrNumber = Any
-struct Decomposition
-    linear::Dict{Int,ExprOrNumber}                       # Coefficients of the elements of z
-    offset::ExprOrNumber                                 # Independent of z
-    nonlinear::Vector{Pair{ExprOrNumber,ExprOrNumber}}   # Coefficient and function that is nonlinear in z
-end
-Decomposition(offset) = Decomposition(Dict{Int,Any}(), offset, [])
-isaffine(d::Decomposition) = isempty(d.nonlinear)
-
 _unwrap(e) = Symbolics.unwrap(e)
-_times(a, b) = _unwrap(Num(a) * Num(b))
-_plus(a, b) = _unwrap(Num(a) + Num(b))
+_is_zero(e) = isequal(SymbolicUtils.unwrap_const(_unwrap(e)), 0)
 
-function _add!(a::Decomposition, b::Decomposition)
-    for (i, c) in b.linear
-        a.linear[i] = haskey(a.linear, i) ? _plus(a.linear[i], c) : c
-    end
-    append!(a.nonlinear, b.nonlinear)
-    Decomposition(a.linear, _plus(a.offset, b.offset), a.nonlinear)
+# Whether an expression contains any of the variables. A reference to a complete array contains its elements
+function _depends(e, variables)
+    arrays = [SymbolicUtils.arguments(v)[1] for v in variables if _is_array_element(v)]
+    SymbolicUtils.query(a -> any(v -> isequal(a, v), variables) || any(v -> isequal(a, v), arrays), _unwrap(e))
 end
 
-_affine_expression(s, d::Decomposition) = reduce(_plus, (_times(d.linear[i], v) for (v, i) in s.variables if haskey(d.linear, i)); init = d.offset)
-
-# Multiply by a factor that is independent of z. The coefficients depend on parameters only, a factor that depends on inputs
-# or time is therefore included in a nonlinear function, unless input-dependent coefficients are requested
-function _scale(s, d::Decomposition, c)
-    coefficient = dependence(s, c) !== :signals
-    linear = Dict{Int,Any}()
-    nonlinear = Pair{Any,Any}[coefficient ? _times(c, b) => ψ : b => _times(c, ψ) for (b, ψ) in d.nonlinear]
-    if coefficient || s.input_dependent_coefficients
-        for (i, a) in d.linear
-            linear[i] = _times(c, a)
-        end
-    elseif !isempty(d.linear)
-        push!(nonlinear, 1 => _times(c, _affine_expression(s, Decomposition(d.linear, 0, []))))
-    end
-    Decomposition(linear, _times(c, d.offset), nonlinear)
+# A, b such that exprs = A*variables + b, or nothing if the expressions are not affine or if A contains any of the variables in excluded
+function _affine_form(exprs, variables, excluded)
+    A, b, isaffine = Symbolics.linear_expansion(_unwrap.(exprs), variables; get_linear_expander_of = v -> Symbolics.LinearExpander(v; strict = true))
+    isaffine && !any(a -> _depends(a, excluded), A) ? (Num.(A), Num.(b)) : nothing
 end
 
-function decompose(s::SymbolicStructure, e)
-    dependence(s, e) === :variables || return Decomposition(e)
-    haskey(s.variables, e) && return Decomposition(Dict{Int,Any}(s.variables[e] => 1), 0, [])
-    op = SymbolicUtils.operation(e)
-    args = SymbolicUtils.arguments(e)
-    varying(a) = dependence(s, a) === :variables
-    if op === (+)
-        return mapreduce(a -> decompose(s, a), _add!, args; init = Decomposition(0))
-    elseif op === (-)
-        length(args) == 1 && return _scale(s, decompose(s, args[1]), -1)
-        return _add!(decompose(s, args[1]), _scale(s, decompose(s, args[2]), -1))
-    elseif op === (*)
-        k = findall(varying, args)
-        c = reduce(_times, (a for a in args if !varying(a)); init = 1)
-        length(k) == 1 && return _scale(s, decompose(s, args[k[1]]), c)
-        ψ = reduce(_times, args[k])
-        return _scale(s, Decomposition(Dict{Int,Any}(), 0, [1 => ψ]), c)
-    elseif op === (/) && !varying(args[2])
-        return _scale(s, decompose(s, args[1]), _unwrap(1 / Num(args[2])))
-    end
-    Decomposition(Dict{Int,Any}(), 0, [1 => e])
+# A list of unique expressions, and variables that represent them. The names must not coincide with those of parameters
+struct Definitions{T}
+    expressions::Vector{T}
+    variables::Vector{Num}
 end
-
-# Replace the affine subexpressions of a nonlinear function by elements of the vector L*z
-struct AffineForms
-    rows::Vector{Dict{Int,Any}}
-    symbols::Vector{Any}
-end
-function _symbol!(f::AffineForms, row)
-    i = findfirst(r -> keys(r) == keys(row) && all(k -> isequal(r[k], row[k]), keys(r)), f.rows)
+Definitions{T}() where T = Definitions{T}([], [])
+function variable!(d::Definitions, e)
+    i = findfirst(isequal(e), d.expressions)
     if i === nothing
-        push!(f.rows, row)
-        push!(f.symbols, _unwrap(only(@variables $(gensym(:ζ))))) # Must not coincide with the name of a parameter
-        i = length(f.rows)
+        push!(d.expressions, e)
+        push!(d.variables, Symbolics.variable(gensym(:v)))
+        i = length(d.expressions)
     end
-    f.symbols[i]
+    d.variables[i]
 end
 
-function replace_affine!(f::AffineForms, s::SymbolicStructure, e)
-    dependence(s, e) === :variables || return e
-    d = decompose(s, e)
-    if length(d.nonlinear) == 1 && isequal(d.nonlinear[1].second, e) # The expression is not a sum and has no constant factor
-        op = SymbolicUtils.operation(e)
-        op isa SymbolicUtils.BasicSymbolic && dependence(s, op) === :variables && unsupported("The function $op depends on the state.")
-        args = map(a -> replace_affine!(f, s, a), SymbolicUtils.arguments(e))
-        return SymbolicUtils.maketerm(typeof(e), op, args, nothing)
-    end
-    r = d.offset
-    isempty(d.linear) || (r = _plus(r, _symbol!(f, d.linear)))
-    for (b, ψ) in d.nonlinear
-        r = _plus(r, _times(b, replace_affine!(f, s, ψ)))
-    end
-    r
+struct Extraction
+    z::Vector{Symbolics.SymbolicT}
+    signals::Vector{Symbolics.SymbolicT} # Inputs and time
+    ζ::Definitions{Vector{Num}}          # ζ = L z, defined by the rows of L
 end
 
-_generate(ex, args...) = Symbolics.build_function(ex, args...; expression = Val(false), force_SA = true, cse = true)[1]
+"""
+    row, offset, nonlinear = extract!(s::Extraction, e, excluded = s.signals, functions = nothing)
 
-function PartiallyLinearFunction(s::SymbolicStructure, exprs, nz, u, ps, t)
-    ds = map(e -> decompose(s, e), exprs)
-    # Input-dependent coefficients are used only outside of nonlinear functions
-    s = SymbolicStructure(s.variables, s.signals, s.parameters, s.arrays, s.dependence, false)
-    n = length(exprs)
-    functions = Any[]
-    coefficients = Dict{Tuple{Int,Int},Any}()
-    for (i, d) in enumerate(ds), (b, ψ) in d.nonlinear
-        j = findfirst(isequal(ψ), functions)
-        if j === nothing
-            push!(functions, ψ)
-            j = length(functions)
+Decompose `e = row'z + offset + nonlinear`, where `offset` does not depend on `z`, and `nonlinear` depends on `z` through `s.ζ` only. `row` does not contain any of the variables in `excluded`, terms with such coefficients are included in `nonlinear`. If `functions` are provided, the nonlinear terms are added to `functions`, and `nonlinear` is a linear combination of the corresponding variables.
+"""
+function extract!(s::Extraction, e, excluded = s.signals, functions = nothing)
+    e = _unwrap(e)
+    row = zeros(Num, length(s.z))
+    _depends(e, s.z) || return row, Num(e), Num(0)
+    affine = _affine_form([e], s.z, excluded)
+    affine === nothing || return vec(affine[1]), affine[2][1], Num(0)
+    SymbolicUtils.iscall(e) || unsupported("The model contains a function of the complete array $e.")
+    op, args = SymbolicUtils.operation(e), SymbolicUtils.arguments(e)
+    op === (+) && return reduce((a, b) -> a .+ b, [extract!(s, a, excluded, functions) for a in args])
+    k = findall(a -> _depends(a, s.z), args)
+    if length(k) == 1 && (op === (*) || op === (/) && k == [1])
+        factor = op((i == k[1] ? 1 : Num(a) for (i, a) in enumerate(args))...)
+        _depends(factor, excluded) || return map(a -> factor .* a, extract!(s, args[k[1]], excluded, functions))
+    end
+    term = Num(SymbolicUtils.maketerm(typeof(e), op, [_unwrap(replace_affine!(s, a)) for a in args], nothing))
+    row, Num(0), functions === nothing ? term : variable!(functions, term)
+end
+
+# Replace the affine part of the argument of a nonlinear function by a variable ζ
+function replace_affine!(s::Extraction, e)
+    row, offset, nonlinear = extract!(s, e)
+    all(_is_zero, row) ? offset + nonlinear : offset + nonlinear + variable!(s.ζ, row)
+end
+
+function PartiallyLinearFunction(exprs, z, u, ps, t; input_dependent = false)
+    any(e -> SymbolicUtils.query(a -> SymbolicUtils.iscall(a) && SymbolicUtils.operation(a) isa SymbolicUtils.Operator, e), exprs) && unsupported("The model contains derivatives that have not been eliminated.")
+    s = Extraction(z, [u; t], Definitions{Vector{Num}}())
+    functions = Definitions{Num}()
+    parts = [extract!(s, e, input_dependent ? empty(s.signals) : s.signals, functions) for e in exprs]
+    M = Num[part[1][j] for part in parts, j in eachindex(z)]
+    c = Num[part[2] for part in parts]
+    generate(ex, args...) = Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), force_SA = true, cse = true)[1]
+    D = nothing
+    if isempty(functions.variables)
+        input_matrix = _affine_form(c, u, [u; t])
+        if input_matrix !== nothing && all(_is_zero, input_matrix[2])
+            D = generate(input_matrix[1])
         end
-        coefficients[i, j] = haskey(coefficients, (i, j)) ? _plus(coefficients[i, j], b) : b
+        # A nonlinear part that is zero, since at least one direction is required
+        variable!(s.ζ, [Num(j == 1) for j in eachindex(z)])
+        variable!(functions, Num(0))
     end
-    forms = AffineForms([], [])
-    φ = Num[replace_affine!(forms, s, ψ) for ψ in functions]
-    if isempty(φ) # A linear function is represented by a nonlinear part that is zero, since at least one direction is required
-        push!(φ, 0)
-        _symbol!(forms, Dict{Int,Any}(1 => 1))
-    end
-    M = Num[get(d.linear, i, 0) for d in ds, i in 1:nz]
-    L = Num[get(r, i, 0) for r in forms.rows, i in 1:nz]
-    B = Num[get(coefficients, (i, j), 0) for i in 1:n, j in eachindex(φ)]
-    c = Num[d.offset for d in ds]
-    D = isempty(functions) ? _input_matrix(s, c, u) : nothing
-    gen(M) = _generate(M, u, ps, t)
-    PartiallyLinearFunction(gen(M), gen(c), gen(B), gen(L), _generate(φ, Num.(forms.symbols), u, ps, t), D)
-end
-
-_occurs(v, e) = isequal(v, e) || SymbolicUtils.iscall(e) && any(a -> _occurs(v, a), SymbolicUtils.arguments(e))
-
-_is_zero(e) = (v = SymbolicUtils.unwrap_const(_unwrap(e)); v isa Number && iszero(v))
-
-# D such that c = D*u, where D depends on parameters only, or nothing
-function _input_matrix(s, c, u)
-    si = SymbolicStructure(Dict{Any,Int}(_unwrap(ui) => i for (i, ui) in enumerate(u)), setdiff(s.signals, _unwrap.(u)), s.parameters, s.arrays, IdDict(), false)
-    ds = map(e -> decompose(si, _unwrap(e)), c)
-    all(d -> isaffine(d) && _is_zero(d.offset), ds) || return nothing
-    Num[get(d.linear, j, 0) for d in ds, j in eachindex(u)]
+    B, _ = _affine_form([part[3] for part in parts], _unwrap.(functions.variables), empty(s.signals))
+    L = Num[row[j] for row in s.ζ.expressions, j in eachindex(z)]
+    PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables), D)
 end
 
 function _substitute_observed(iosys, exprs)
@@ -217,7 +130,7 @@ function _substitute_observed(iosys, exprs)
 end
 
 """
-    model = partially_linear_model(prob::StateEstimationProblem; input_dependent_A = false)
+    (; dynamics, outputs) = partially_linear_model(prob::StateEstimationProblem; input_dependent_A = false)
 
 Determine the linear and the nonlinear part of the dynamics and of the outputs from the equations of the model. An [`UnsupportedModelError`](@ref LowLevelParticleFiltersMTK.UnsupportedModelError) is thrown if the structure cannot be determined, e.g., if the model contains algebraic equations, or if the outputs depend on the disturbance inputs.
 
@@ -243,31 +156,17 @@ function partially_linear_model(prob::StateEstimationProblem; input_dependent_A 
     result
 end
 
-function _partially_linear_model(prob, input_dependent_A)
-    (; iosys, nx, nw, na) = prob
+function _partially_linear_model(prob, input_dependent)
+    (; iosys, na) = prob
     na == 0 || unsupported("The model contains $na algebraic equation(s).")
-    t = ModelingToolkit.get_iv(iosys)
-    x, u, w, ps = map(v -> Any[_unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs, prob.ps))
-    variables = Dict{Any,Int}(z => i for (i, z) in enumerate([x; w]))
-    parameters = Set{Any}(ps)
-    # The elements of array-valued parameters that are part of the parameter object
-    for q in ps
-        _isarraysym(q) && union!(parameters, _unwrap.(vec(collect(Symbolics.wrap(q)))))
-    end
-    arrays = Set{Any}(SymbolicUtils.arguments(v)[1] for v in [x; w; u] if _is_array_element(v))
-    s = SymbolicStructure(variables, Set{Any}([u; _unwrap(t)]), parameters, arrays, IdDict(), input_dependent_A)
-
+    x, u, w = map(v -> Symbolics.SymbolicT[_unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs))
+    t = _unwrap(ModelingToolkit.get_iv(iosys))
     equations = Dict{Any,Any}(_unwrap(only(SymbolicUtils.arguments(_unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(iosys))
     all(xi -> haskey(equations, xi), x) || unsupported("The equations of the model are not on explicit form.")
     rhs = _substitute_observed(iosys, [equations[xi] for xi in x])
-    dynamics = PartiallyLinearFunction(s, rhs, nx + nw, prob.inputs, prob.ps, t)
-
     y = _substitute_observed(iosys, prob.outputs)
-    any(e -> any(wi -> _occurs(wi, e), w), y) && unsupported("The outputs depend on the disturbance inputs.")
-    sy = SymbolicStructure(filter(((_, i),) -> i <= nx, variables), s.signals, parameters, arrays, IdDict(), false)
-    outputs = PartiallyLinearFunction(sy, y, nx, prob.inputs, prob.ps, t)
-    D = outputs.D === nothing ? nothing : _generate(outputs.D, prob.inputs, prob.ps, t)
-    PartiallyLinearModel(dynamics, outputs, D)
+    !isempty(w) && any(e -> _depends(e, w), y) && unsupported("The outputs depend on the disturbance inputs.")
+    (; dynamics = PartiallyLinearFunction(rhs, [x; w], u, prob.ps, t; input_dependent), outputs = PartiallyLinearFunction(y, x, u, prob.ps, t))
 end
 
 # The value and the partial derivatives of a matrix, which is a single matrix unless the elements are of type ForwardDiff.Dual
@@ -326,8 +225,8 @@ function _measurement_model(prob, model, p)
     (; nx, nu, ny) = prob
     f = model.outputs
     u0 = zeros(SVector{nu})
-    if model.D !== nothing
-        D = nu == 0 ? 0 : model.D(u0, p, 0.0)
+    if f.D !== nothing
+        D = nu == 0 ? 0 : f.D(u0, p, 0.0)
         return LinearMeasurementModel(f.M(u0, p, 0.0), D, prob.dg.Σ; ny)
     end
     V, _ = _independent_directions(f.L(u0, p, 0.0))
@@ -366,14 +265,15 @@ function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discr
     wcols(M) = _columns(M, Val(nx + 1), Val(nw))
     if input_dependent_A
         A = (u, p, t) -> xcols(f.M(u, p, t))
+        B = f.B
         Bw = (u, p, t) -> wcols(f.M(u, p, t))
     else
         M = f.M(u0, p, 0.0)
-        A, Bw = xcols(M), wcols(M)
+        A, B, Bw = xcols(M), f.B(u0, p, 0.0), wcols(M)
     end
     φ(z, u, p, t) = f.φ(T * z, u, p, t)
     Vt = V'
-    dynamics = discretization(φ, A, f.B(u0, p, 0.0), xcols(Vt)', Ts; f.c, Bw, W = wcols(Vt)')
+    dynamics = discretization(φ, A, B, xcols(Vt)', Ts; f.c, Bw, W = wcols(Vt)')
     DirectionalMUKF{false,true}(; dynamics, common..., kwargs...)
 end
 

@@ -19,7 +19,7 @@ function check_structure(prob; p = prob.p, kwargs...)
         x, u, w, time = 0.5randn(SVector{nx}), 0.5randn(SVector{nu}), 0.5randn(SVector{nw}), rand()
         @test model.dynamics([x; w], u, p, time) ≈ prob.f_cont(x, u, p, time, w)
         @test model.outputs(x, u, p, time) ≈ prob.g(x, u, p, time)
-        model.D === nothing || @test model.outputs.M(u, p, time)*x + model.D(u, p, time)*u ≈ prob.g(x, u, p, time)
+        model.outputs.D === nothing || @test model.outputs.M(u, p, time)*x + model.outputs.D(u, p, time)*u ≈ prob.g(x, u, p, time)
     end
 end
 
@@ -50,7 +50,7 @@ const inputs = [SA[3sign(sin(0.05k))] for k in 1:400]
     probq = problem(masses, [sys.u], [sys.q, sys.y], [sys.w])
     check_structure(probq)
     @test nonlinear_dimensions(probq) == (dynamics = 2, outputs = 1)
-    @test partially_linear_model(probq).D === nothing
+    @test partially_linear_model(probq).outputs.D === nothing
 
     # Conditions, products, noise that enters nonlinearly, time-varying functions, array-valued variables and parameters
     @component function Assorted(; name)
@@ -200,13 +200,10 @@ end
     Random.seed!(1)
     y = simulate(get_filter(prob, UnscentedKalmanFilter), inputs)[3]
     setter = parameter_setter(prob, [sys.k, sys.m])
-    for discretization in (nothing, SeeToDee.StrangSplitting)
-        cost(θ) = loglik(get_filter(remake(prob; p = setter(θ)), DirectionalMUKF; discretization), inputs, y)
-        θ = [2.1, 0.9]
-        g = ForwardDiff.gradient(cost, θ)
-        fd = [(cost(θ + 1e-5e) - cost(θ - 1e-5e))/2e-5 for e in eachcol(Matrix(1.0I, 2, 2))]
-        @test g ≈ fd rtol = 1e-4
-    end
+    cost(θ) = loglik(get_filter(remake(prob; p = setter(θ)), DirectionalMUKF), inputs, y)
+    θ = [2.1, 0.9]
+    fd = [(cost(θ + 1e-5e) - cost(θ - 1e-5e))/2e-5 for e in eachcol(Matrix(1.0I, 2, 2))]
+    @test ForwardDiff.gradient(cost, θ) ≈ fd rtol = 1e-4
 end
 
 @testset "linear model" begin

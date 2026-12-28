@@ -22,7 +22,6 @@ LowLevelParticleFiltersMTK.ParameterSetter
 
 ```@docs
 LowLevelParticleFiltersMTK.partially_linear_model
-LowLevelParticleFiltersMTK.PartiallyLinearModel
 LowLevelParticleFiltersMTK.nonlinear_dimensions
 LowLevelParticleFiltersMTK.UnsupportedModelError
 ```

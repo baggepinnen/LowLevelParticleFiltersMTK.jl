@@ -74,6 +74,7 @@ The arguments of ``φ`` are the largest subexpressions that are affine in the st
 - Models with algebraic equations, outputs that depend on disturbance inputs, and problems constructed with `split = true`, are not supported and result in an `UnsupportedModelError`.
 - Products of state variables and functions of inputs or time are treated as nonlinear by default, see the argument `input_dependent_A`.
 - Expressions are not simplified. A linear expression that is written as a nonlinear one, such as `(x + 1)^2 - x^2`, is treated as nonlinear.
+- Differentiation with ForwardDiff with respect to parameters that enter ``A`` is supported with the default discretization. With `SeeToDee.StrangSplitting` and `SeeToDee.ExponentialEuler`, it requires a method of `exp` for matrices of dual numbers.
 - A model that is nonlinear in all directions is supported, but the number of sigma points is then the same as for the `UnscentedKalmanFilter`.
 
 See [`get_filter`](@ref) for all options.
