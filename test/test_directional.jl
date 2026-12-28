@@ -174,6 +174,22 @@ end
         @test ForwardDiff.gradient(cost, θ) ≈ fd rtol = 1e-4
     end
 
+    # Each filter has its own work arrays
+    @named loop = Loop(; k = 0.3)
+    s = complete(loop)
+    probl = problem(loop, [s.u], [s.y], [s.w]; reassemble_alg)
+    work_array(kf) = only(filter(q -> q isa LowLevelParticleFiltersMTK.WorkArray && length(q.cache.du) == 9, kf.p))
+    for F in (UnscentedKalmanFilter, ExtendedKalmanFilter, DirectionalMUKF)
+        @test work_array(get_filter(probl, F)) !== work_array(get_filter(probl, F))
+    end
+
+    # The minimum-norm solution is used for singular matrices
+    solve_linear_system = LowLevelParticleFiltersMTK.solve_linear_system
+    for A in ([0.0 1 1; -3 -4 -7; -1 -2 -3], [1.0 2; 2 4], randn(5, 5))
+        b = A*ones(size(A, 1)) .+ (1:size(A, 1))
+        @test solve_linear_system(A..., b...) ≈ pinv(A)*b
+    end
+
     # Cart with n pendulums with varying inertia, the accelerations are given implicitly by the mass matrix. The position of the
     # cart does not enter, and the velocity enters only as a part of the force
     @component function CartPendulums(; name, n = 2)

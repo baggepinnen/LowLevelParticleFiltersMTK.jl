@@ -157,7 +157,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     if !isempty(work_arrays) && p isa Tuple
         p = ntuple(length(p)) do i
             n = i <= length(ps) ? get(work_arrays, Symbolics.unwrap(ps[i]), nothing) : nothing
-            n === nothing ? p[i] : ModelingToolkitBase.DiffCacheAllocatorAPIWrapper(ModelingToolkitBase.DiffCache(zeros(n)))
+            n === nothing ? p[i] : WorkArray(ModelingToolkitBase.DiffCache(zeros(n)))
         end
     end
 
@@ -183,6 +183,12 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
 
     StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g.f_oop, ps, p, df, dg, d0, Ts, names)
 end
+
+# Array that the generated code writes to when a linear system of equations is solved. Each filter has its own work arrays, such
+# that different filters can be used in different threads
+const WorkArray = ModelingToolkitBase.DiffCacheAllocatorAPIWrapper
+copy_work_arrays(p) = p
+copy_work_arrays(p::Tuple) = map(pi -> pi isa WorkArray ? deepcopy(pi) : pi, p)
 
 struct FCont{F,FA}
     f::F
@@ -407,11 +413,11 @@ function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; 
         R1c = R1(mean(prob.d0), zeros(prob.nu), p, 0.0)
         R1 = R1c
     end
-    ExtendedKalmanFilter(prob.f, prob.g, R1, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p, names = SignalNames(prob.names, "EKF"), kwargs...)
+    ExtendedKalmanFilter(prob.f, prob.g, R1, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "EKF"), kwargs...)
 end
 
 function get_filter(prob::StateEstimationProblem, ::Type{UnscentedKalmanFilter}; p = prob.p, kwargs...)
-    UnscentedKalmanFilter{false,false,true,false}(prob.f, prob.g, prob.df.Σ, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p, names = SignalNames(prob.names, "UKF"), kwargs...)
+    UnscentedKalmanFilter{false,false,true,false}(prob.f, prob.g, prob.df.Σ, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "UKF"), kwargs...)
 end
 
 """
@@ -509,7 +515,7 @@ function get_filter(prob::StateEstimationProblem, ::Type{DAEUnscentedKalmanFilte
 
     DAEUnscentedKalmanFilter(prob.f, prob.g, residual, get_x_z, build_xz,
                              R1_diff, prob.dg.Σ, d0_diff;
-                             xz0, nu=prob.nu, ny=prob.ny, Ts=prob.Ts, p,
+                             xz0, nu=prob.nu, ny=prob.ny, Ts=prob.Ts, p = copy_work_arrays(p),
                              constraint_solver,
                              names = SignalNames(prob.names, "DAEUKF"),
                              kwargs...)

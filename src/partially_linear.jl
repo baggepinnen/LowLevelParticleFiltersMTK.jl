@@ -56,7 +56,8 @@ function depends_on(variables)
     AnySubexpression(in(set))
 end
 
-# The solution of A*x = b, where the arguments are the elements of A in column-major order followed by those of b
+# The solution of A*x = b, where the arguments are the elements of A in column-major order followed by those of b. The
+# minimum-norm least-squares solution is returned if A is singular, in the same way as by the function used by mtkcompile
 @generated function solve_linear_system(args::Vararg{Real,N}) where N
     n = isqrt(N)
     T = float(promote_type(args...))
@@ -64,7 +65,8 @@ end
         A = SMatrix{$n,$n,$T}($((:(args[$i]) for i in 1:n^2)...))
         b = SVector{$n,$T}($((:(args[$i]) for i in n^2+1:N)...))
         F = lu(A; check = false)
-        issuccess(F) ? F \ b : pinv(A) * b
+        pivots = abs.(diag(F.U))
+        issuccess(F) && minimum(pivots) > $n * eps($T) * maximum(pivots) ? F \ b : pinv(A) * b
     end
 end
 
@@ -78,7 +80,7 @@ _is_solution_element(e) = _is_call(e, getindex) && _is_call(SymbolicUtils.argume
 """
 Replace the linear systems of equations that `mtkcompile` solves numerically as a part of the dynamics (`inline_linear_sccs = true`). Elements of a solution appear as `getindex(safe_ldiv(A, b), i)`, where `A` and `b` are written to work arrays. These are replaced by calls to `solve_linear_system` with the elements of `A` and `b` as arguments.
 """
-function replace_linear_solves(e, results = Dict{Any,Any}())
+function replace_linear_solves(e, results)
     e = _unwrap(e)
     e isa Symbolics.SymbolicT && SymbolicUtils.iscall(e) || return e
     get!(results, e) do
@@ -122,7 +124,7 @@ struct Extraction
     depends_on_z::AnySubexpression
     depends_on_signals::AnySubexpression # Inputs and time
     ζ::Definitions{Vector{Num}}       # ζ = L z, defined by the rows of L
-    replaced::Dict{Symbolics.SymbolicT,Num} # Results of replace_affine!
+    extracted::Dict{Any,Any}          # Results of extract!, since subexpressions may be shared
 end
 
 """
@@ -132,6 +134,9 @@ Decompose `e = row'z + offset + nonlinear`, where `offset` does not depend on `z
 """
 function extract!(s::Extraction, e, excluded = s.depends_on_signals, functions = nothing)
     e = _unwrap(e)
+    get!(() -> _extract!(s, e, excluded, functions), s.extracted, (e, functions === nothing))
+end
+function _extract!(s, e, excluded, functions)
     row = zeros(Num, length(s.z))
     s.depends_on_z(e) || return row, Num(e), Num(0)
     if _is_solution_element(e)
@@ -140,9 +145,11 @@ function extract!(s::Extraction, e, excluded = s.depends_on_signals, functions =
         n = isqrt(length(args))
         A, b = args[1:n^2], args[n^2+1:end]
         if !any(s.depends_on_z, A) && !any(excluded, A) # The solution is a linear combination of the elements of b
-            return mapreduce((a, b) -> a .+ b, 1:n) do j
-                Num(_solution(A, [k == j for k in 1:n])[i]) .* extract!(s, b[j], excluded, functions)
-            end
+            solve(b) = all(_is_zero, b) ? Num(0) : Num(_solution(A, b)[i])
+            parts = [extract!(s, bj, excluded, functions) for bj in b]
+            row = [solve([part[1][k] for part in parts]) for k in eachindex(row)]
+            nonlinear = sum(_is_zero(parts[j][3]) ? Num(0) : solve([k == j for k in 1:n]) * parts[j][3] for j in 1:n)
+            return row, solve([part[2] for part in parts]), nonlinear
         end
         term = Num(_solution(replace_affine!.(Ref(s), A), replace_affine!.(Ref(s), b))[i])
         return row, Num(0), functions === nothing ? term : variable!(functions, term)
@@ -163,16 +170,13 @@ end
 
 # Replace the affine part of the argument of a nonlinear function by a variable ζ
 function replace_affine!(s::Extraction, e)
-    get!(s.replaced, e) do
-        row, offset, nonlinear = extract!(s, e)
-        all(_is_zero, row) ? offset + nonlinear : offset + nonlinear + variable!(s.ζ, row)
-    end
+    row, offset, nonlinear = extract!(s, e)
+    all(_is_zero, row) ? offset + nonlinear : offset + nonlinear + variable!(s.ζ, row)
 end
 
 _contains_operation(f, exprs) = any(AnySubexpression(e -> SymbolicUtils.iscall(e) && f(SymbolicUtils.operation(e))), exprs)
 
 function PartiallyLinearFunction(exprs, z, u, ps, t; input_dependent = false)
-    exprs = replace_linear_solves.(exprs)
     _contains_operation(op -> op isa SymbolicUtils.Operator, exprs) && unsupported("The model contains derivatives that have not been eliminated.")
     s = Extraction(z, depends_on(z), depends_on([u; t]), Definitions{Vector{Num}}(), Dict())
     functions = Definitions{Num}()
@@ -237,8 +241,9 @@ function _partially_linear_model(prob, input_dependent)
     t = _unwrap(ModelingToolkit.get_iv(iosys))
     equations = Dict{Any,Any}(_unwrap(only(SymbolicUtils.arguments(_unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(iosys))
     all(xi -> haskey(equations, xi), x) || unsupported("The equations of the model are not on explicit form.")
-    rhs = [_unwrap(equations[xi]) for xi in x]
-    y = _substitute_observed(iosys, prob.outputs)
+    results = Dict{Any,Any}()
+    rhs = [replace_linear_solves(equations[xi], results) for xi in x]
+    y = [replace_linear_solves(yi, results) for yi in _substitute_observed(iosys, prob.outputs)]
     any(depends_on(w), y) && unsupported("The outputs depend on the disturbance inputs.")
     (; dynamics = PartiallyLinearFunction(rhs, [x; w], u, prob.ps, t; input_dependent), outputs = PartiallyLinearFunction(y, x, u, prob.ps, t))
 end
@@ -330,7 +335,7 @@ function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discr
     f = model.dynamics
     u0 = zeros(SVector{nu})
     V, T = _independent_directions(f.L(u0, p, 0.0))
-    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p,
+    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p),
         weight_params = _default_weights(size(V, 2)), names = SignalNames(prob.names, "DirectionalMUKF"))
     if discretization === nothing
         return DirectionalMUKF{false,true}(; dynamics = prob.f, V, common..., kwargs...)
