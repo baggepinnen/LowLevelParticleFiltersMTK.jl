@@ -57,6 +57,8 @@ map(filters) do kf
 end
 ```
 
+The splitting method requires fewer calculations per step than the default, but it is of second order, while `Rk4` is of fourth order. The default is preferable if the splitting method is not sufficiently accurate for the chosen sample interval, e.g., for weakly damped systems with stiff nonlinear springs. `SeeToDee.ExponentialEuler` requires even fewer calculations, but is of first order only.
+
 The solution can be wrapped in a [`StateEstimationSolution`](@ref) for symbolic indexing
 ```@example DIRECTIONAL
 sol = StateEstimationSolution(forward_trajectory(filters.directional_split, u, y), prob)
