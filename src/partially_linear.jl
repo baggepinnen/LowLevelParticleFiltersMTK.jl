@@ -343,7 +343,7 @@ end
 Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that uses sigma points only along the directions of the state space that enter the dynamics nonlinearly. The directions are determined from the equations of the model, see [`partially_linear_model`](@ref LowLevelParticleFiltersMTK.partially_linear_model). The filter can be used in the same way as the `UnscentedKalmanFilter`, and requires fewer evaluations of the dynamics if the dimension of the nonlinear part of the model is smaller than that of the state and the disturbance inputs, see [`nonlinear_dimensions`](@ref LowLevelParticleFiltersMTK.nonlinear_dimensions). An `UnsupportedModelError` is thrown for models for which the structure cannot be determined, such as models with algebraic equations.
 
 # Discretization
-- By default, the discretized dynamics `prob.f` are used, i.e., the same dynamics as for the other filters. The directions are those of the continuous-time dynamics. Unless the forward Euler method is used, the discrete-time dynamics depend nonlinearly on additional directions, with a dependence that is small for small sample intervals. The covariance along these directions is propagated using the Jacobian of the dynamics.
+- By default, the discretized dynamics `prob.f` are used, i.e., the same dynamics as for the other filters. The number of directions is that of the continuous-time dynamics, and the directions are computed for the center of the sample interval, which is an approximation intended for accurate discretization methods, such as `SeeToDee.Rk4`. The neglected part of the nonlinearity decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics, and is taken into account by linearization, using the Jacobian of the dynamics.
 - `discretization`: An integrator for partially linear dynamics that preserves the number of nonlinear directions, `SeeToDee.StrangSplitting` or `SeeToDee.ExponentialEuler`. This makes the propagation consistent with the discretized dynamics, and no Jacobian is computed. In general, any function `discretization(φ, A, B, V, Ts; c, Bw, W)` that returns dynamics that can be passed to `DirectionalMUKF` without the argument `V`.
 - `input_dependent_A`: Include products of state variables and functions of inputs or time in the linear part. This may reduce the number of sigma points, but the matrix exponential is computed in each time step. Only used together with `discretization`.
 
@@ -358,14 +358,18 @@ function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discr
     model = partially_linear_model(prob; input_dependent_A)
     f = model.dynamics
     u0 = zeros(SVector{nu})
+    xcols(M) = _columns(M, Val(1), Val(nx))
+    wcols(M) = _columns(M, Val(nx + 1), Val(nw))
     V, T = _independent_directions(f.L(u0, p, 0.0))
     common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p),
         weight_params = _default_weights(size(V, 2)), names = SignalNames(prob.names, "DirectionalMUKF"))
     if discretization === nothing
+        # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'V, where A includes the noise as a constant
+        # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
+        M = f.M(u0, p, 0.0)
+        V = V + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(V')'))
         return DirectionalMUKF{false,true}(; dynamics = prob.f, V, common..., kwargs...)
     end
-    xcols(M) = _columns(M, Val(1), Val(nx))
-    wcols(M) = _columns(M, Val(nx + 1), Val(nw))
     if input_dependent_A
         A = (u, p, t) -> xcols(f.M(u, p, t))
         B = f.B

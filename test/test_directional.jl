@@ -340,6 +340,21 @@ end
     @test allocations(kfq, inputs[1], SVector{2}(yq[1])) == 0
 end
 
+@testset "directions of the discrete-time dynamics" begin
+    # Part of the variation of the Jacobian that is not represented by the directions
+    function neglected(Ts)
+        probT = problem(masses, [sys.u], [sys.y], [sys.w]; Ts)
+        V = get_filter(probT, DirectionalMUKF).V
+        Random.seed!(1)
+        J(z) = ForwardDiff.jacobian(z -> probT.f(z[SOneTo(4)], SA[1.0], probT.p, 0.0, z[SA[5]]), z)
+        J0 = J(zeros(SVector{5}))
+        Δ = reduce(vcat, [Matrix(J(0.1randn(SVector{5})) - J0) for _ in 1:50])
+        norm(Δ*nullspace(Matrix(V')))/norm(Δ)
+    end
+    @test neglected(0.01) < 0.01
+    @test log2(neglected(0.01)/neglected(0.005)) ≈ 2 atol = 0.2
+end
+
 @testset "parameters" begin
     Random.seed!(1)
     y = simulate(get_filter(prob, UnscentedKalmanFilter), inputs)[3]
