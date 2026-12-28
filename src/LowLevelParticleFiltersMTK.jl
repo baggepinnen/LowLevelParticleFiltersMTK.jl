@@ -11,6 +11,7 @@ using LinearAlgebra, Statistics
 using StaticArrays
 using RecipesBase
 using ModelingToolkit: generate_control_function, build_explicit_observed_function, SymbolicUtils, ModelingToolkitBase, MTKTearing
+using ModelingToolkit.StructuralTransformations: DefaultReassembleAlgorithm
 import ModelingToolkit: parameters
 import SciMLBase
 using SciMLBase: remake
@@ -23,9 +24,9 @@ ModelingToolkit.parameters(f::LowLevelParticleFilters.AbstractFilter) = LowLevel
 # Results of partially_linear_model, computed when first used and shared by problems created by remake
 struct StructureCache
     lock::ReentrantLock
-    models::Dict{Bool,Any}
+    models::Dict{Tuple{Bool,Bool},Any}
 end
-StructureCache() = StructureCache(ReentrantLock(), Dict{Bool,Any}())
+StructureCache() = StructureCache(ReentrantLock(), Dict())
 
 struct StateEstimationProblem
     model
@@ -76,6 +77,8 @@ A structure representing a state-estimation problem.
 - `pmap`: A dictionary mapping symbolic variables to their values. If a variable is not provided, it is assumed to be initialized to zero.
 - `init`: If `true`, the initial state is computed using an initialization problem. If `false`, the initial state is computed using the `get_u0` function.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, default matches MTK's `true`.
+- `static`: If `true` (default), static arrays are used for the state and the covariance matrix, and as output of the generated dynamics function. Use `static = false` for models with a large state dimension, for which the compilation time with static arrays is long.
+- `inline_linear_sccs`: If `true` (default), algebraic equations that are linear in the algebraic variables, e.g., accelerations determined by a mass matrix, are solved as a part of the dynamics. The corresponding variables are then not a part of the state. If `false`, these equations may remain as algebraic equations, which requires a filter that supports them, such as the `DAEUnscentedKalmanFilter`. The option has no effect if `model` is already compiled, or if the keyword argument `reassemble_alg` of `mtkcompile` is provided.
 - `xscalemap`: A dictionary mapping state variables to scaling factors. This is used to scale the state variables during integration to improve numerical stability. If a variable is not provided, it is assumed to have a scaling factor of 1.0. If provided, `discretization` is a function with signature `discretization(f_cont, Ts, x_inds, alg_inds, nu, scale_x)` where `scale_x` is a vector of scaling factors for the state variables.
 
 ## Usage:
@@ -88,12 +91,13 @@ sol       = StateEstimationSolution(filtersol, prob)   # Package into higher-lev
 plot(sol, idxs=[prob.state; prob.outputs; prob.inputs]) # Plot the solution
 ```
 """
-function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = false, simplify=false, force_SA=true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
+function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = false, simplify=false, force_SA=static, inline_linear_sccs = true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
 
     # We always generate two versions of the dynamics function, the difference between them is that one has a signature augmented with disturbance inputs w, f(x,u,p,t,w), and the other does not, f(x,u,p,t).
     # The particular filter used for estimation dictates which version of the dynamics function will be used.
     if !ModelingToolkit.isscheduled(model)
-        model = mtkcompile(model; inputs, outputs, disturbance_inputs, simplify, split, kwargs...)
+        reassemble_alg = DefaultReassembleAlgorithm(; inline_linear_sccs, analytical_linear_scc_limit = inline_linear_sccs ? 1 : 2)
+        model = mtkcompile(model; inputs, outputs, disturbance_inputs, simplify, split, reassemble_alg, kwargs...)
     end
     f, x_sym, ps, iosys = generate_control_function(model, inputs, disturbance_inputs; simplify, split, force_SA, disturbance_argument=false, kwargs...);
     f_aug, _ = generate_control_function(model, inputs, disturbance_inputs; simplify, split, force_SA, disturbance_argument=true, kwargs...);
@@ -459,7 +463,7 @@ or provide a consistent `x0map`.
 """
 function get_filter(prob::StateEstimationProblem, ::Type{DAEUnscentedKalmanFilter};
                     constraint_solver, p = prob.p, kwargs...)
-    prob.na > 0 || error("Model has no algebraic equations; use UnscentedKalmanFilter instead.")
+    prob.na > 0 || error("Model has no algebraic equations; use UnscentedKalmanFilter instead. Algebraic equations that are linear in the algebraic variables are solved as a part of the dynamics unless the problem is created with `inline_linear_sccs = false`.")
     nx_diff = length(prob.x_inds)
 
     xi_sv = SVector{nx_diff}(prob.x_inds)

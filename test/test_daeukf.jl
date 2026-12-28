@@ -67,6 +67,7 @@
                   cpend.λ => 0.0]
 
     prob_pend = StateEstimationProblem(cpend, pend_inputs, pend_outputs;
+                                       inline_linear_sccs = false,
                                        disturbance_inputs = pend_dist_in,
                                        df = df_dae, dg = dg_dae,
                                        discretization = dae_disc,
@@ -221,6 +222,7 @@ end
                ccs.vx => 0.0, ccs.vy => 0.0, ccs.vz => 0.0, ccs.λ => 0.0]
 
     prob_c = StateEstimationProblem(ccs, cubic_inputs, cubic_outputs;
+                                    inline_linear_sccs = false,
                                     disturbance_inputs = cubic_dist_in,
                                     df = df_c, dg = dg_c,
                                     discretization = dae_disc_c,

@@ -133,7 +133,6 @@ end
 end
 
 @testset "linear systems of equations solved as a part of the dynamics" begin
-    reassemble_alg = ModelingToolkit.StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = true, analytical_linear_scc_limit = 1)
     contains_solve(prob) = occursin("safe_ldiv", string(ModelingToolkit.full_equations(prob.iosys)))
     # The matrix is constant for k = 0 and depends on the state otherwise
     @component function Loop(; name, k)
@@ -154,7 +153,7 @@ end
     for (k, dynamics) in ((0.0, 1), (0.3, 4)), init in (false, true)
         @named loop = Loop(; k)
         s = complete(loop)
-        probl = problem(loop, [s.u], [s.y, s.y2], [s.w]; reassemble_alg, init)
+        probl = problem(loop, [s.u], [s.y, s.y2], [s.w]; init)
         k == 0 || @test contains_solve(probl)
         check_structure(probl)
         # For a constant matrix, only sin(q) is nonlinear. Otherwise, all state variables and the noise enter nonlinearly
@@ -174,10 +173,13 @@ end
         @test ForwardDiff.gradient(cost, θ) ≈ fd rtol = 1e-4
     end
 
-    # Each filter has its own work arrays
+    # Without this option, the equations remain as algebraic equations
     @named loop = Loop(; k = 0.3)
     s = complete(loop)
-    probl = problem(loop, [s.u], [s.y], [s.w]; reassemble_alg)
+    @test problem(loop, [s.u], [s.y], [s.w]; inline_linear_sccs = false).na > 0
+
+    # Each filter has its own work arrays
+    probl = problem(loop, [s.u], [s.y], [s.w])
     work_array(kf) = only(filter(q -> q isa LowLevelParticleFiltersMTK.WorkArray && length(q.cache.du) == 9, kf.p))
     for F in (UnscentedKalmanFilter, ExtendedKalmanFilter, DirectionalMUKF)
         @test work_array(get_filter(probl, F)) !== work_array(get_filter(probl, F))
@@ -185,9 +187,12 @@ end
 
     # The minimum-norm solution is used for singular matrices
     solve_linear_system = LowLevelParticleFiltersMTK.solve_linear_system
-    for A in ([0.0 1 1; -3 -4 -7; -1 -2 -3], [1.0 2; 2 4], randn(5, 5))
+    for A in ([0.0 1 1; -3 -4 -7; -1 -2 -3], [1.0 2; 2 4], randn(5, 5), randn(8, 8), ones(7, 7))
         b = A*ones(size(A, 1)) .+ (1:size(A, 1))
         @test solve_linear_system(A..., b...) ≈ pinv(A)*b
+        rank(A) == size(A, 1) || continue
+        g(q) = solve_linear_system((q*A + A.^2)..., b...)
+        @test ForwardDiff.derivative(g, 1.0) ≈ (g(1 + 1e-6) - g(1 - 1e-6))/2e-6 rtol = 1e-5
     end
 
     # Cart with n pendulums with varying inertia, the accelerations are given implicitly by the mass matrix. The position of the
@@ -208,13 +213,30 @@ end
     end
     @named cart = CartPendulums()
     s = complete(cart)
-    probc = problem(cart, [s.u], [s.y], [s.w]; reassemble_alg, σ0 = 0.1)
+    probc = problem(cart, [s.u], [s.y], [s.w]; σ0 = 0.1)
     @test contains_solve(probc)
     check_structure(probc)
     @test nonlinear_dimensions(probc) == (dynamics = 5, outputs = 1) # θ, ω and w - d*v, of nx + nw = 7
     ukf = get_filter(probc, UnscentedKalmanFilter)
-    y = simulate(ukf, inputs)[3]
-    @test forward_trajectory(get_filter(probc, DirectionalMUKF), inputs, y).ll ≈ forward_trajectory(ukf, inputs, y).ll rtol = 0.01
+    yc = simulate(ukf, inputs)[3] # y would be modified by CartPendulums
+    ref = forward_trajectory(ukf, inputs, yc)
+    @test forward_trajectory(get_filter(probc, DirectionalMUKF), inputs, yc).ll ≈ ref.ll rtol = 0.01
+
+    # Arrays with dynamic size, and a linear system that is solved without static arrays
+    @named cart7 = CartPendulums(n = 7)
+    s7 = complete(cart7)
+    for (sys, ss) in ((cart, s), (cart7, s7))
+        probs, probd = (problem(sys, [ss.u], [ss.y], [ss.w]; σ0 = 0.1, static) for static in (true, false))
+        check_structure(probd)
+        @test probd.f(probd.d0.μ, [0.1], probd.p, 0.0) isa Vector
+        for discretization in (nothing, SeeToDee.StrangSplitting)
+            kf = get_filter(probd, DirectionalMUKF; discretization)
+            @test kf.x isa Vector && kf.R isa Matrix
+            sys === cart7 && continue
+            @test forward_trajectory(kf, inputs, yc).ll ≈ forward_trajectory(get_filter(probs, DirectionalMUKF; discretization), inputs, yc).ll
+        end
+        sys === cart7 && @test forward_trajectory(get_filter(probd, DirectionalMUKF), inputs[1:20], yc[1:20]).ll ≈ forward_trajectory(get_filter(probd, UnscentedKalmanFilter), inputs[1:20], yc[1:20]).ll rtol = 0.02
+    end
 end
 
 @testset "directions that are linearly dependent" begin
