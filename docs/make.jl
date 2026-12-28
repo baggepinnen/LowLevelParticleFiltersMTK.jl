@@ -8,6 +8,7 @@ makedocs(
     pages = [
         "Home" => "index.md",
         "Parameter estimation" => "parameter_estimation.md",
+        "DirectionalMUKF" => "directional_mukf.md",
         "API" => "api.md",
     ],
     format = Documenter.HTML(prettyurls = haskey(ENV, "CI")),

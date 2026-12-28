@@ -3,14 +3,14 @@ module LowLevelParticleFiltersMTK
 
 using ModelingToolkit
 using LowLevelParticleFilters
-using LowLevelParticleFilters: SimpleMvNormal, AbstractKalmanFilter, DAEUnscentedKalmanFilter
+using LowLevelParticleFilters: SimpleMvNormal, AbstractKalmanFilter, DAEUnscentedKalmanFilter, DirectionalMUKF, TrivialParams, MerweParams, SignalNames
 using MonteCarloMeasurements
 using Distributions
 using ForwardDiff
 using LinearAlgebra, Statistics
 using StaticArrays
 using RecipesBase
-using ModelingToolkit: generate_control_function, build_explicit_observed_function
+using ModelingToolkit: generate_control_function, build_explicit_observed_function, SymbolicUtils
 import ModelingToolkit: parameters
 import SciMLBase
 using SciMLBase: remake
@@ -44,7 +44,9 @@ struct StateEstimationProblem
     d0
     Ts
     names
+    structure::Dict{Bool,Any} # Results of partially_linear_model, computed when first used
 end
+StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., Dict{Bool,Any}())
 
 
 
@@ -209,7 +211,7 @@ function SciMLBase.remake(prob::StateEstimationProblem; p = prob.p, df = prob.df
             SimpleMvNormal(T.(d00.μ), T.(d00.Σ))
         end
     end
-    StateEstimationProblem(prob.model, prob.iosys, prob.inputs, prob.outputs, prob.disturbance_inputs, prob.state, prob.nx, prob.nu, prob.ny, prob.nw, prob.na, prob.x_inds, prob.a_inds, prob.f, prob.f_cont, prob.g, prob.ps, p, df, dg, d0, prob.Ts, prob.names)
+    StateEstimationProblem(prob.model, prob.iosys, prob.inputs, prob.outputs, prob.disturbance_inputs, prob.state, prob.nx, prob.nu, prob.ny, prob.nw, prob.na, prob.x_inds, prob.a_inds, prob.f, prob.f_cont, prob.g, prob.ps, p, df, dg, d0, prob.Ts, prob.names, prob.structure)
 end
 
 
@@ -972,5 +974,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
 
 end
     
+
+include("partially_linear.jl")
 
 end
