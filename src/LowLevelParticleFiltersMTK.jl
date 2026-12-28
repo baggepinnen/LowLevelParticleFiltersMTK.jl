@@ -79,6 +79,7 @@ A structure representing a state-estimation problem.
 - `init`: If `true`, the initial state is computed using an initialization problem. If `false`, the initial state is computed using the `get_u0` function.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, default matches MTK's `true`.
 - `static`: If `true` (default), static arrays are used for the state and the covariance matrix. Use `static = false` for models with a large state dimension, for which the compilation time with static arrays is long.
+- `split`: If `false` (default), the parameter object `prob.p` is a tuple with one entry for each parameter in `prob.ps`. If `true`, it is of type `ModelingToolkit.MTKParameters`, which is required for models with parameters that are not numbers, e.g., a struct that is an argument of a registered function.
 - `inline_linear_sccs`: If `true` (default), algebraic equations that are linear in the algebraic variables, e.g., accelerations determined by a mass matrix, are solved as a part of the dynamics. The corresponding variables are then not a part of the state. This can fail for models with nonlinear algebraic equations, for which ModelingToolkit may report a cycle in the equations. If `false`, these equations may remain as algebraic equations, which requires a filter that supports them, such as the `DAEUnscentedKalmanFilter`. The option has no effect if `model` is already compiled, or if the keyword argument `reassemble_alg` of `mtkcompile` is provided.
 - `xscalemap`: A dictionary mapping state variables to scaling factors. This is used to scale the state variables during integration to improve numerical stability. If a variable is not provided, it is assumed to have a scaling factor of 1.0. If provided, `discretization` is a function with signature `discretization(f_cont, Ts, x_inds, alg_inds, nu, scale_x)` where `scale_x` is a vector of scaling factors for the state variables.
 
@@ -199,7 +200,7 @@ end
 const WorkArray = ModelingToolkitBase.DiffCacheAllocatorAPIWrapper
 copy_work_arrays(p) = p
 copy_work_arrays(p::Tuple) = map(pi -> pi isa WorkArray ? deepcopy(pi) : pi, p)
-copy_work_arrays(p::ModelingToolkit.MTKParameters) = isempty(p.caches) ? p : deepcopy(p)
+copy_work_arrays(p::ModelingToolkit.MTKParameters) = isempty(p.caches) ? p : ModelingToolkit.MTKParameters(p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, deepcopy(p.caches))
 
 # Output function (x, u, p, t) for which the disturbance inputs are zero. The disturbance inputs may occur in the generated code
 # also if the outputs do not depend on them, since the numeric type of the work arrays is determined from all inputs
@@ -228,6 +229,7 @@ end
 _numeric_eltype(x::Number) = typeof(x)
 _numeric_eltype(x::AbstractArray{<:Number}) = eltype(x)
 _numeric_eltype(x::Tuple) = mapreduce(_numeric_eltype, promote_type, x; init=Union{})
+_numeric_eltype(p::ModelingToolkit.MTKParameters) = _numeric_eltype((p.tunable, p.initials, p.discrete, p.constant))
 _numeric_eltype(x) = Union{}
 
 _cov_eltype(d) = hasproperty(d, :Σ) ? eltype(d.Σ) : Union{}
@@ -326,7 +328,7 @@ end
 
 function _parameter_indices(prob::StateEstimationProblem, syms)
     p = prob.p
-    p isa Union{Tuple, AbstractVector} || throw(ArgumentError("The parameter object `prob.p` must be a `Tuple` or an `AbstractVector`, got $(typeof(p)). Parameter objects of other types are obtained when the problem is constructed with `split = true`, construct the problem with `split = false` (the default) instead."))
+    p isa Union{Tuple, AbstractVector} || throw(ArgumentError("The parameter object `prob.p` must be a `Tuple` or an `AbstractVector`, got $(typeof(p)). Parameter objects of other types are obtained when the problem is constructed with `split = true`, for which `ModelingToolkit.setp_oop(prob.iosys, syms)(prob.p, θ)` returns a parameter object with new values. If all parameters are scalar numbers, the problem can also be constructed with `split = false` (the default)."))
     syms = syms isa Union{AbstractVector, Tuple} ? collect(syms) : [syms]
     for (j, s) in enumerate(syms)
         for k in 1:j-1

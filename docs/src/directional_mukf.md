@@ -65,13 +65,44 @@ sol = StateEstimationSolution(forward_trajectory(filters.directional_split, u, y
 sol[cmodel.F, dist = true][end]
 ```
 
+## Parameters that are not numbers
+A characteristic curve may be represented by a struct that is a parameter of the model and an argument of a registered function. The problem is then constructed with `split = true`, for which the parameter object is of type `ModelingToolkit.MTKParameters`.
+```@example DIRECTIONAL
+struct Curve
+    a::Float64
+end
+evaluate(c::Curve, x) = c.a*x^3
+@register_symbolic evaluate(c::Curve, x)
+
+@component function Damped(; name)
+    pars = @parameters curve::Curve=Curve(1.0) [tunable = false] k=1.0
+    vars = @variables x(t)=1 v(t)=0 u(t)=0 w(t) y(t)
+    System([D(x) ~ v, D(v) ~ -k*x - evaluate(curve, v) + u + w, y ~ x], t, vars, pars; name)
+end
+
+@named damped = Damped()
+cdamped = complete(damped)
+prob_split = StateEstimationProblem(damped, [cdamped.u], [cdamped.y]; disturbance_inputs = [cdamped.w], Ts, split = true,
+    df = SimpleMvNormal(SA[4.0;;]), dg = SimpleMvNormal(SA[0.01;;]),
+    discretization = (f, Ts, x_inds, alg_inds, nu) -> SeeToDee.Rk4(f, Ts))
+LowLevelParticleFiltersMTK.nonlinear_dimensions(prob_split)
+```
+The function [`parameter_setter`](@ref) requires `split = false`. For `split = true`, a parameter object with new values is obtained using `ModelingToolkit.setp_oop`
+```@example DIRECTIONAL
+setter = ModelingToolkit.setp_oop(prob_split.iosys, [cdamped.k])
+p = setter(prob_split.p, [2.0])
+kf = get_filter(remake(prob_split; p), DirectionalMUKF)
+nothing # hide
+```
+
 ## Supported models
 The equations are written on the form
 ```math
 \dot x = A x + c(u, p, t) + B_w w + B φ(V^T x + W^T w, u, p, t)
 ```
 The arguments of ``φ`` are the largest subexpressions that are affine in the state and the disturbance inputs and occur in nonlinear functions, products or conditions. No assumption is made about the functions, and the result does not depend on the values of the state. The following applies:
-- Models with algebraic equations, functions of complete arrays that contain state variables, and problems constructed with `split = true`, are not supported and result in an `UnsupportedModelError`.
+- Models with algebraic equations, and functions of complete arrays that contain state variables, are not supported and result in an `UnsupportedModelError`.
+- Parameters that are not numbers require `split = true`, see [Parameters that are not numbers](@ref). A registered function with such an argument is treated as a nonlinear function of its arguments that depend on the state. The value returned by a function of the state must be a number.
 - Algebraic equations that are linear in the algebraic variables are by default solved as a part of the dynamics, see the argument `inline_linear_sccs` of [`StateEstimationProblem`](@ref). This is common for mechanical models, where the accelerations are determined by a mass matrix. If the matrix of the linear system depends on parameters only, the solution does not add any nonlinear directions.
 - Products of state variables and functions of inputs or time are treated as nonlinear by default, see the argument `input_dependent_A`.
 - Expressions are not simplified. A linear expression that is written as a nonlinear one, such as `(x + 1)^2 - x^2`, is treated as nonlinear.
