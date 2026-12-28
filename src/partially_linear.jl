@@ -193,7 +193,7 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; static, input_dependent = f
     parts = [extract!(s, e, input_dependent ? Returns(false) : s.depends_on_signals, functions) for e in exprs]
     M = Num[part[1][j] for part in parts, j in eachindex(z)]
     c = Num[part[2] for part in parts]
-    generate(ex, args...) = Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), force_SA = static, cse = true)[1]
+    generate(ex, args...) = Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto = static ? SArray : Array, cse = true)[1]
     D = nothing
     if isempty(functions.variables)
         input_matrix = _affine_form(c, u, depends_on(u), s.depends_on_signals)
@@ -217,10 +217,20 @@ function _substitute_observed(iosys, exprs)
     map(e -> _unwrap(Symbolics.fixpoint_sub(e, subs)), exprs)
 end
 
+# The outputs as functions of the state, the inputs and the parameters. The filters do not support outputs that depend on the disturbance
+function check_outputs(prob)
+    y = @lock prob.structure.lock get!(prob.structure.models, :outputs) do
+        results = Dict{Any,Any}()
+        [replace_linear_solves(yi, results) for yi in _substitute_observed(prob.iosys, prob.outputs)]
+    end
+    any(depends_on(Symbolics.SymbolicT[_unwrap(wi) for wi in prob.disturbance_inputs]), y) && throw(ArgumentError("The outputs depend on the disturbance inputs, which is not supported by the filters. Introduce a state variable, e.g., a low-pass filter, between the disturbance and the output."))
+    y
+end
+
 """
     (; dynamics, outputs) = partially_linear_model(prob::StateEstimationProblem; input_dependent_A = false)
 
-Determine the linear and the nonlinear part of the dynamics and of the outputs from the equations of the model. An [`UnsupportedModelError`](@ref LowLevelParticleFiltersMTK.UnsupportedModelError) is thrown if the structure cannot be determined, e.g., if the model contains algebraic equations, or if the outputs depend on the disturbance inputs.
+Determine the linear and the nonlinear part of the dynamics and of the outputs from the equations of the model. An [`UnsupportedModelError`](@ref LowLevelParticleFiltersMTK.UnsupportedModelError) is thrown if the structure cannot be determined, e.g., if the model contains algebraic equations.
 
 The dynamics are written on the form
 ```math
@@ -254,8 +264,7 @@ function _partially_linear_model(prob, input_dependent, static)
     all(xi -> haskey(equations, xi), x) || unsupported("The equations of the model are not on explicit form.")
     results = Dict{Any,Any}()
     rhs = [replace_linear_solves(equations[xi], results) for xi in x]
-    y = [replace_linear_solves(yi, results) for yi in _substitute_observed(iosys, prob.outputs)]
-    any(depends_on(w), y) && unsupported("The outputs depend on the disturbance inputs.")
+    y = check_outputs(prob)
     (; dynamics = PartiallyLinearFunction(rhs, [x; w], u, prob.ps, t; static, input_dependent), outputs = PartiallyLinearFunction(y, x, u, prob.ps, t; static))
 end
 

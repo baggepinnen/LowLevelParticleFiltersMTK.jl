@@ -185,6 +185,23 @@ end
         @test work_array(get_filter(probl, F)) !== work_array(get_filter(probl, F))
     end
 
+    # The parameter object with split = true, outputs that are eliminated by mtkcompile, and samples of such variables
+    for init in (false, true)
+        probs = problem(loop, [s.u], [s.y], [s.w]; split = true, init)
+        x0 = probs.d0.μ
+        @test probs.f_cont(x0, inputs[1], probs.p, 0.1, SA[0.2]) ≈ probl.f_cont(x0, inputs[1], probl.p, 0.1, SA[0.2])
+        kfs = [get_filter(probs, UnscentedKalmanFilter) for _ in 1:2]
+        @test kfs[1].p.caches[1][1] !== kfs[2].p.caches[1][1]
+        sol = StateEstimationSolution(forward_trajectory(kfs[1], inputs[1:3], [SA[0.1] for _ in 1:3]), probs)
+        A = [(i == j ? 8.0 : 0.1i*j) + 2 + 0.3sol[s.r][2] for i in 1:3, j in 1:3]
+        # The disturbance is zero in the output
+        v = A \ [sol[s.x][2] + inputs[2][1], sin(sol[s.q][2]) + 2sol[s.x][2], sol[s.q][2] - sol[s.x][2]]
+        @test sol[s.v[2]][2] ≈ v[2]
+        samples = sol[s.v[2], Nsamples = 100][2]
+        @test length(samples.particles) == 100
+        @test mean(samples.particles) ≈ v[2] atol = 0.2
+    end
+
     # The minimum-norm solution is used for singular matrices
     solve_linear_system = LowLevelParticleFiltersMTK.solve_linear_system
     for A in ([0.0 1 1; -3 -4 -7; -1 -2 -3], [1.0 2; 2 4], randn(5, 5), randn(8, 8), ones(7, 7))
@@ -232,6 +249,7 @@ end
         for discretization in (nothing, SeeToDee.StrangSplitting)
             kf = get_filter(probd, DirectionalMUKF; discretization)
             @test kf.x isa Vector && kf.R isa Matrix
+            discretization === nothing && @test kf.V isa Matrix
             sys === cart7 && continue
             @test forward_trajectory(kf, inputs, yc).ll ≈ forward_trajectory(get_filter(probs, DirectionalMUKF; discretization), inputs, yc).ll
         end
@@ -402,7 +420,10 @@ end
     end
     @named feedthrough = Feedthrough()
     fs = complete(feedthrough)
-    @test_throws "disturbance inputs" partially_linear_model(problem(feedthrough, [fs.u], [fs.y], [fs.w]))
+    probf = problem(feedthrough, [fs.u], [fs.y], [fs.w])
+    for F in (UnscentedKalmanFilter, ExtendedKalmanFilter, DirectionalMUKF)
+        @test_throws "disturbance inputs" get_filter(probf, F)
+    end
 end
 
 end
