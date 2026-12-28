@@ -434,6 +434,7 @@ evaluate(c::Curve, x) = c.a*x^3
     for (model, s) in ((masses, sys), (curves, cs))
         prob2 = problem(model, [s.u], [s.q, s.y], [s.w]; split = true)
         check_structure(prob2)
+        @test isequal(only(LowLevelParticleFiltersMTK._substitute_observed(prob2.iosys, [Initial(s.F)])), Initial(s.F))
         @test nonlinear_dimensions(prob2) == nonlinear_dimensions(prob1)
         setter1 = m -> parameter_setter(prob1, [sys.m])([m])
         setter2 = m -> ModelingToolkit.setp_oop(prob2.iosys, [s.m])(prob2.p, [m])

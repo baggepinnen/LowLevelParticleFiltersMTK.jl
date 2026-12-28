@@ -232,7 +232,7 @@ function _substitute_observed(iosys, exprs)
     for (k, v) in ModelingToolkit.bindings(iosys)
         v === missing || SymbolicUtils.unwrap_const(_unwrap(v)) === missing || (subs[_unwrap(k)] = v)
     end
-    map(e -> _unwrap(Symbolics.fixpoint_sub(e, subs)), exprs)
+    map(e -> _unwrap(Symbolics.fixpoint_sub(e, subs, ModelingToolkit.Initial)), exprs) # The argument of Initial is not substituted
 end
 
 # The outputs as functions of the state, the inputs and the parameters. The filters do not support outputs that depend on the disturbance

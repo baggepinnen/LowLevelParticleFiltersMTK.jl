@@ -65,7 +65,7 @@ sol = StateEstimationSolution(forward_trajectory(filters.directional_split, u, y
 sol[cmodel.F, dist = true][end]
 ```
 
-## Parameters that are not numbers
+## Struct-valued parameters
 A characteristic curve may be represented by a struct that is a parameter of the model and an argument of a registered function. The problem is then constructed with `split = true`, for which the parameter object is of type `ModelingToolkit.MTKParameters`.
 ```@example DIRECTIONAL
 struct Curve
@@ -94,6 +94,7 @@ p = setter(prob_split.p, [2.0])
 kf = get_filter(remake(prob_split; p), DirectionalMUKF)
 nothing # hide
 ```
+If a struct contains numbers of type `ForwardDiff.Dual`, the argument `d0` of [`remake`](@ref) must be provided, with a mean and a covariance matrix of the corresponding element type, since `remake` determines the numeric type of `d0` from the numeric parameters only.
 
 ## Supported models
 The equations are written on the form
@@ -102,7 +103,7 @@ The equations are written on the form
 ```
 The arguments of ``φ`` are the largest subexpressions that are affine in the state and the disturbance inputs and occur in nonlinear functions, products or conditions. No assumption is made about the functions, and the result does not depend on the values of the state. The following applies:
 - Models with algebraic equations, and functions of complete arrays that contain state variables, are not supported and result in an `UnsupportedModelError`.
-- Parameters that are not numbers require `split = true`, see [Parameters that are not numbers](@ref). A registered function with such an argument is treated as a nonlinear function of its arguments that depend on the state. The value returned by a function of the state must be a number.
+- Struct-valued parameters require `split = true`, see [Struct-valued parameters](@ref). A registered function with such an argument is treated as a nonlinear function of its arguments that depend on the state. The value returned by a function of the state must be a number.
 - Algebraic equations that are linear in the algebraic variables are by default solved as a part of the dynamics, see the argument `inline_linear_sccs` of [`StateEstimationProblem`](@ref). This is common for mechanical models, where the accelerations are determined by a mass matrix. If the matrix of the linear system depends on parameters only, the solution does not add any nonlinear directions.
 - Products of state variables and functions of inputs or time are treated as nonlinear by default, see the argument `input_dependent_A`.
 - Expressions are not simplified. A linear expression that is written as a nonlinear one, such as `(x + 1)^2 - x^2`, is treated as nonlinear.
