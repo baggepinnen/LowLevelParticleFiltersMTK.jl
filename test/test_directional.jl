@@ -3,6 +3,10 @@ using LowLevelParticleFiltersMTK, LowLevelParticleFilters, ModelingToolkit, SeeT
 using LowLevelParticleFiltersMTK: partially_linear_model, nonlinear_dimensions, UnsupportedModelError
 using LowLevelParticleFilters: SimpleMvNormal, DirectionalMeasurementModel
 using ModelingToolkit: t_nounits as t, D_nounits as D
+import ExponentialUtilities
+
+# Required for the derivative of the matrix exponential used by SeeToDee.StrangSplitting
+LinearAlgebra.exp!(A::AbstractMatrix{<:ForwardDiff.Dual}) = ExponentialUtilities.exponential!(A)
 
 cov_matrix(n, σ2) = SMatrix{n,n}(σ2*I(n))
 rk4(f, Ts, args...) = SeeToDee.Rk4(f, Ts)
@@ -41,6 +45,9 @@ end
 const sys = complete(masses)
 const prob = problem(masses, [sys.u], [sys.y], [sys.w])
 const inputs = [SA[3sign(sin(0.05k))] for k in 1:400]
+
+step!(kf, u, y) = (correct!(kf, u, y); predict!(kf, u); nothing)
+allocations(kf, u, y) = (step!(kf, u, y); @allocated step!(kf, u, y))
 
 @testset "structure" begin
     check_structure(prob)
@@ -125,6 +132,75 @@ end
     @test nonlinear_dimensions(probn).dynamics == 1
 end
 
+@testset "linear systems of equations solved as a part of the dynamics" begin
+    reassemble_alg = ModelingToolkit.StructuralTransformations.DefaultReassembleAlgorithm(; inline_linear_sccs = true, analytical_linear_scc_limit = 1)
+    contains_solve(prob) = occursin("safe_ldiv", string(ModelingToolkit.full_equations(prob.iosys)))
+    # The matrix is constant for k = 0 and depends on the state otherwise
+    @component function Loop(; name, k)
+        pars = @parameters a=2.0 b=1.0
+        vars = @variables x(t)=1 q(t)=1 r(t)=1 (v(t))[1:3]=ones(3) u(t)=0 w(t) y(t) y2(t)
+        A = [(i == j ? 8.0 : 0.1i*j) + a + k*r for i in 1:3, j in 1:3]
+        rhs = [x + u + 2w, sin(q) + 2x, b*q - x]
+        eqs = [
+            [sum(A[i, j]*v[j] for j in 1:3) ~ rhs[i] for i in 1:3]
+            D(x) ~ -v[1]
+            D(q) ~ u - v[2] - q
+            D(r) ~ x - r
+            y ~ x + q
+            y2 ~ r + sin(q)
+        ]
+        System(eqs, t, [x; q; r; collect(v); u; w; y; y2], pars; name)
+    end
+    for (k, dynamics) in ((0.0, 1), (0.3, 4)), init in (false, true)
+        @named loop = Loop(; k)
+        s = complete(loop)
+        probl = problem(loop, [s.u], [s.y, s.y2], [s.w]; reassemble_alg, init)
+        k == 0 || @test contains_solve(probl)
+        check_structure(probl)
+        # For a constant matrix, only sin(q) is nonlinear. Otherwise, all state variables and the noise enter nonlinearly
+        @test nonlinear_dimensions(probl) == (; dynamics, outputs = 1)
+        ukf = get_filter(probl, UnscentedKalmanFilter)
+        y = simulate(ukf, inputs)[3]
+        ref = forward_trajectory(ukf, inputs, y)
+        for discretization in (nothing, SeeToDee.StrangSplitting)
+            kf = get_filter(probl, DirectionalMUKF; discretization)
+            @test forward_trajectory(kf, inputs, y).ll ≈ ref.ll rtol = 0.01
+        end
+        @test allocations(get_filter(probl, DirectionalMUKF; discretization = SeeToDee.StrangSplitting), inputs[1], SVector{2}(y[1])) == 0
+        setter = parameter_setter(probl, [s.a, s.b])
+        cost(θ) = loglik(get_filter(remake(probl; p = setter(θ)), DirectionalMUKF), inputs[1:50], y[1:50])
+        θ = [2.1, 0.9]
+        fd = [(cost(θ + 1e-5e) - cost(θ - 1e-5e))/2e-5 for e in eachcol(Matrix(1.0I, 2, 2))]
+        @test ForwardDiff.gradient(cost, θ) ≈ fd rtol = 1e-4
+    end
+
+    # Cart with n pendulums with varying inertia, the accelerations are given implicitly by the mass matrix. The position of the
+    # cart does not enter, and the velocity enters only as a part of the force
+    @component function CartPendulums(; name, n = 2)
+        pars = @parameters m=0.2 l=0.5 d=0.1
+        vars = @variables x(t)=0 v(t)=0 a(t) (θ(t))[1:n]=0.1ones(n) (ω(t))[1:n]=zeros(n) (α(t))[1:n] u(t)=0 w(t) y(t)
+        eqs = [
+            D(x) ~ v
+            D(v) ~ a
+            [D(θ[i]) ~ ω[i] for i in 1:n]
+            [D(ω[i]) ~ α[i] for i in 1:n]
+            (1 + n*m)*a + sum(m*l*cos(θ[i])*α[i] for i in 1:n) ~ u + w - d*v + sum(m*l*sin(θ[i])*ω[i]^2 for i in 1:n)
+            [m*l*cos(θ[i])*a + m*l^2*(1 + 0.2sin(θ[i])^2)*α[i] ~ -m*9.8*l*sin(θ[i]) - 0.01ω[i] for i in 1:n]
+            y ~ x
+        ]
+        System(eqs, t, [x; v; a; collect(θ); collect(ω); collect(α); u; w; y], pars; name)
+    end
+    @named cart = CartPendulums()
+    s = complete(cart)
+    probc = problem(cart, [s.u], [s.y], [s.w]; reassemble_alg, σ0 = 0.1)
+    @test contains_solve(probc)
+    check_structure(probc)
+    @test nonlinear_dimensions(probc) == (dynamics = 5, outputs = 1) # θ, ω and w - d*v, of nx + nw = 7
+    ukf = get_filter(probc, UnscentedKalmanFilter)
+    y = simulate(ukf, inputs)[3]
+    @test forward_trajectory(get_filter(probc, DirectionalMUKF), inputs, y).ll ≈ forward_trajectory(ukf, inputs, y).ll rtol = 0.01
+end
+
 @testset "directions that are linearly dependent" begin
     @component function Dependent(; name)
         pars = @parameters a=1.0 b=2.0
@@ -154,9 +230,6 @@ end
         @test forward_trajectory(kf, u, y).ll ≈ forward_trajectory(get_filter(probp, UnscentedKalmanFilter), u, y).ll rtol = 0.02
     end
 end
-
-step!(kf, u, y) = (correct!(kf, u, y); predict!(kf, u); nothing)
-allocations(kf, u, y) = (step!(kf, u, y); @allocated step!(kf, u, y))
 
 @testset "nearly dependent and vanishing directions" begin
     directions = LowLevelParticleFiltersMTK._independent_directions
@@ -215,10 +288,12 @@ end
     Random.seed!(1)
     y = simulate(get_filter(prob, UnscentedKalmanFilter), inputs)[3]
     setter = parameter_setter(prob, [sys.k, sys.m])
-    cost(θ) = loglik(get_filter(remake(prob; p = setter(θ)), DirectionalMUKF), inputs, y)
-    θ = [2.1, 0.9]
-    fd = [(cost(θ + 1e-5e) - cost(θ - 1e-5e))/2e-5 for e in eachcol(Matrix(1.0I, 2, 2))]
-    @test ForwardDiff.gradient(cost, θ) ≈ fd rtol = 1e-4
+    for discretization in (nothing, SeeToDee.StrangSplitting)
+        cost(θ) = loglik(get_filter(remake(prob; p = setter(θ)), DirectionalMUKF; discretization), inputs, y)
+        θ = [2.1, 0.9]
+        fd = [(cost(θ + 1e-5e) - cost(θ - 1e-5e))/2e-5 for e in eachcol(Matrix(1.0I, 2, 2))]
+        @test ForwardDiff.gradient(cost, θ) ≈ fd rtol = 1e-4
+    end
 end
 
 @testset "linear model" begin

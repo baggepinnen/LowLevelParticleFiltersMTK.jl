@@ -56,6 +56,45 @@ function depends_on(variables)
     AnySubexpression(in(set))
 end
 
+# The solution of A*x = b, where the arguments are the elements of A in column-major order followed by those of b
+@generated function solve_linear_system(args::Vararg{Real,N}) where N
+    n = isqrt(N)
+    T = float(promote_type(args...))
+    quote
+        A = SMatrix{$n,$n,$T}($((:(args[$i]) for i in 1:n^2)...))
+        b = SVector{$n,$T}($((:(args[$i]) for i in n^2+1:N)...))
+        F = lu(A; check = false)
+        issuccess(F) ? F \ b : pinv(A) * b
+    end
+end
+
+function _solution(A, b)
+    args = Symbolics.SArgsT(_unwrap.([vec(A); b]))
+    Symbolics.STerm(solve_linear_system, args; type = Vector{Real}, shape = SymbolicUtils.ShapeVecT((1:length(b),)))
+end
+_is_call(e, op) = e isa Symbolics.SymbolicT && SymbolicUtils.iscall(e) && SymbolicUtils.operation(e) === op
+_is_solution_element(e) = _is_call(e, getindex) && _is_call(SymbolicUtils.arguments(e)[1], solve_linear_system)
+
+"""
+Replace the linear systems of equations that `mtkcompile` solves numerically as a part of the dynamics (`inline_linear_sccs = true`). Elements of a solution appear as `getindex(safe_ldiv(A, b), i)`, where `A` and `b` are written to work arrays. These are replaced by calls to `solve_linear_system` with the elements of `A` and `b` as arguments.
+"""
+function replace_linear_solves(e, results = Dict{Any,Any}())
+    e = _unwrap(e)
+    e isa Symbolics.SymbolicT && SymbolicUtils.iscall(e) || return e
+    get!(results, e) do
+        op, args = SymbolicUtils.operation(e), SymbolicUtils.arguments(e)
+        if op === getindex && _is_call(args[1], MTKTearing.safe_ldiv)
+            A, b = map(SymbolicUtils.arguments(args[1])) do M
+                M = _is_call(M, SymbolicUtils.Code.with_allocator) ? SymbolicUtils.arguments(M)[2] : M
+                map(m -> replace_linear_solves(m, results), Symbolics.scalarize(SymbolicUtils.unwrap_const(M)))
+            end
+            return _solution(A, b)[args[2]]
+        end
+        new_args = map(a -> replace_linear_solves(a, results), args)
+        all(splat(isequal), zip(args, new_args)) ? e : SymbolicUtils.maketerm(typeof(e), op, new_args, nothing)
+    end
+end
+
 # A, b such that exprs = A*variables + b, or nothing if the expressions are not affine or if excluded(a) for any element a of A
 function _affine_form(exprs, variables, depends, excluded)
     A, b, isaffine = Symbolics.linear_expansion(_unwrap.(exprs), variables; get_linear_expander_of = v -> Symbolics.LinearExpander(v; strict = true))
@@ -95,6 +134,19 @@ function extract!(s::Extraction, e, excluded = s.depends_on_signals, functions =
     e = _unwrap(e)
     row = zeros(Num, length(s.z))
     s.depends_on_z(e) || return row, Num(e), Num(0)
+    if _is_solution_element(e)
+        solution, i = SymbolicUtils.arguments(e)
+        args = SymbolicUtils.arguments(solution)
+        n = isqrt(length(args))
+        A, b = args[1:n^2], args[n^2+1:end]
+        if !any(s.depends_on_z, A) && !any(excluded, A) # The solution is a linear combination of the elements of b
+            return mapreduce((a, b) -> a .+ b, 1:n) do j
+                Num(_solution(A, [k == j for k in 1:n])[i]) .* extract!(s, b[j], excluded, functions)
+            end
+        end
+        term = Num(_solution(replace_affine!.(Ref(s), A), replace_affine!.(Ref(s), b))[i])
+        return row, Num(0), functions === nothing ? term : variable!(functions, term)
+    end
     SymbolicUtils.symtype(e) <: Number || unsupported("The model contains a function of an array that depends on the state: $e.")
     affine = _affine_form([e], s.z, s.depends_on_z, excluded)
     affine === nothing || return vec(affine[1]), affine[2][1], Num(0)
@@ -120,8 +172,8 @@ end
 _contains_operation(f, exprs) = any(AnySubexpression(e -> SymbolicUtils.iscall(e) && f(SymbolicUtils.operation(e))), exprs)
 
 function PartiallyLinearFunction(exprs, z, u, ps, t; input_dependent = false)
+    exprs = replace_linear_solves.(exprs)
     _contains_operation(op -> op isa SymbolicUtils.Operator, exprs) && unsupported("The model contains derivatives that have not been eliminated.")
-    _contains_operation(op -> op isa Function && nameof(op) === :safe_ldiv, exprs) && unsupported("The model contains a linear system of equations that is solved numerically.")
     s = Extraction(z, depends_on(z), depends_on([u; t]), Definitions{Vector{Num}}(), Dict())
     functions = Definitions{Num}()
     parts = [extract!(s, e, input_dependent ? Returns(false) : s.depends_on_signals, functions) for e in exprs]

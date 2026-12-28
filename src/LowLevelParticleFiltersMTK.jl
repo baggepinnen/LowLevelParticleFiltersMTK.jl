@@ -10,7 +10,7 @@ using ForwardDiff
 using LinearAlgebra, Statistics
 using StaticArrays
 using RecipesBase
-using ModelingToolkit: generate_control_function, build_explicit_observed_function, SymbolicUtils
+using ModelingToolkit: generate_control_function, build_explicit_observed_function, SymbolicUtils, ModelingToolkitBase, MTKTearing
 import ModelingToolkit: parameters
 import SciMLBase
 using SciMLBase: remake
@@ -135,7 +135,9 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     # Merge x0map and pmap into a single op mapping for InitializationProblem
     op = Dict(x0map)
     inputmap = Dict([inputs .=> 0.0; disturbance_inputs .=> 0.0]) # Ensure inputs are initialized to zero if not provided
-    op = merge(inputmap, op, pmap)
+    # Work arrays used for the solution of linear systems of equations as a part of the dynamics (inline_linear_sccs = true)
+    work_arrays = SymbolicUtils.getmetadata(iosys, ModelingToolkitBase.DiffCacheParams, Dict{Any,Int}())
+    op = merge(inputmap, op, pmap, Dict(k => 0.0 for k in keys(work_arrays)))
     if init
         initprob = ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined)
         initsol = solve(initprob)
@@ -150,6 +152,13 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
         # x0 = SVector{nx}(ModelingToolkit.get_u0(iosys, op))
         # p0 = ModelingToolkit.get_p(iosys, op)
         p = p0 isa AbstractVector ? tuple(p0...) : p0
+    end
+
+    if !isempty(work_arrays) && p isa Tuple
+        p = ntuple(length(p)) do i
+            n = i <= length(ps) ? get(work_arrays, Symbolics.unwrap(ps[i]), nothing) : nothing
+            n === nothing ? p[i] : ModelingToolkitBase.DiffCacheAllocatorAPIWrapper(ModelingToolkitBase.DiffCache(zeros(n)))
+        end
     end
 
     if dists
