@@ -20,6 +20,13 @@ export remake, parameter_setter, get_parameters
 
 ModelingToolkit.parameters(f::LowLevelParticleFilters.AbstractFilter) = LowLevelParticleFilters.parameters(f)
 
+# Results of partially_linear_model, computed when first used and shared by problems created by remake
+struct StructureCache
+    lock::ReentrantLock
+    models::Dict{Bool,Any}
+end
+StructureCache() = StructureCache(ReentrantLock(), Dict{Bool,Any}())
+
 struct StateEstimationProblem
     model
     iosys
@@ -44,9 +51,9 @@ struct StateEstimationProblem
     d0
     Ts
     names
-    structure::Dict{Bool,Any} # Results of partially_linear_model, computed when first used
+    structure::StructureCache
 end
-StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., Dict{Bool,Any}())
+StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., StructureCache())
 
 
 

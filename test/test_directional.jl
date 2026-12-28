@@ -143,6 +143,31 @@ end
 step!(kf, u, y) = (correct!(kf, u, y); predict!(kf, u); nothing)
 allocations(kf, u, y) = (step!(kf, u, y); @allocated step!(kf, u, y))
 
+@testset "nearly dependent and vanishing directions" begin
+    directions = LowLevelParticleFiltersMTK._independent_directions
+    for L in (SA[1.0 1e-11; 1 0], SA[1 1; 1 1.00000001; 2 2.00000001], SA[4_000_000_000 0; 2_000_000_000 0], SA[0.0 0.0], SA[1f0 0.1f0; 2f0 0.2f0], randn(SMatrix{5,3}))
+        V, T = directions(L)
+        @test V'V ≈ I
+        @test T*V' ≈ L rtol = 100eps(float(eltype(L)))
+        @test size(V, 2) == max(1, rank(float.(L); rtol = 1e-14 + 10*(eltype(L) === Float32)*eps(Float32)))
+    end
+    # The parameter ζ1 has the same name as a generated variable without gensym, and a direction vanishes for a = 0
+    @component function Coinciding(; name)
+        pars = @parameters a=0.0 ζ1=2.0
+        vars = @variables x(t)=0 z(t)=1 u(t)=0 w(t) y(t)
+        System([D(x) ~ sin(x + a*z + ζ1) + sin(x + ζ1) + u + w, D(z) ~ -z, y ~ sin(x + ζ1)], t, vars, pars; name)
+    end
+    @named coinciding = Coinciding()
+    csys = complete(coinciding)
+    probc = problem(coinciding, [csys.u], [csys.y], [csys.w])
+    check_structure(probc)
+    setter = parameter_setter(probc, [csys.a])
+    @test nonlinear_dimensions(probc).dynamics == 1
+    @test nonlinear_dimensions(probc; p = setter([0.5])).dynamics == 2
+    step(a) = get_filter(remake(probc; p = setter([a])), DirectionalMUKF; discretization = SeeToDee.ExponentialEuler).dynamics(SA[0.1, 1.0], SA[0.0], setter([a]), 0.0, SA[0.0])
+    @test ForwardDiff.derivative(step, 0.0) ≈ (step(1e-6) - step(-1e-6))/2e-6 rtol = 1e-6
+end
+
 @testset "comparison with the UnscentedKalmanFilter" begin
     Random.seed!(1)
     ukf = get_filter(prob, UnscentedKalmanFilter)
@@ -232,6 +257,19 @@ end
     proba = problem(algebraic, [als.u], [als.y], [als.w])
     @test_throws UnsupportedModelError get_filter(proba, DirectionalMUKF)
     @test_throws "algebraic equation" partially_linear_model(proba)
+    # An unsupported parameter object does not affect the original problem
+    fresh = problem(masses, [sys.u], [sys.y], [sys.w])
+    @test_throws UnsupportedModelError partially_linear_model(remake(fresh; p = (; k = 1.0)))
+    @test nonlinear_dimensions(fresh).dynamics == 2
+    @test_throws UnsupportedModelError get_filter(problem(masses, [sys.u], [sys.y], [sys.w]; split = true, init = true), DirectionalMUKF)
+    # Disturbance input in the output
+    @component function Feedthrough(; name)
+        vars = @variables x(t)=1 u(t)=0 w(t) y(t)
+        System([D(x) ~ -x + u + w, y ~ x + w^2], t, vars, []; name)
+    end
+    @named feedthrough = Feedthrough()
+    fs = complete(feedthrough)
+    @test_throws "disturbance inputs" partially_linear_model(problem(feedthrough, [fs.u], [fs.y], [fs.w]))
 end
 
 end
