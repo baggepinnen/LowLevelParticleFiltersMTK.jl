@@ -4,6 +4,7 @@ using LowLevelParticleFiltersMTK: partially_linear_model, nonlinear_dimensions, 
 using LowLevelParticleFilters: SimpleMvNormal, DirectionalMeasurementModel
 using ModelingToolkit: t_nounits as t, D_nounits as D
 import ExponentialUtilities
+Random.seed!(0)
 
 # Required for the derivative of the matrix exponential used by SeeToDee.StrangSplitting
 LinearAlgebra.exp!(A::AbstractMatrix{<:ForwardDiff.Dual}) = ExponentialUtilities.exponential!(A)
@@ -57,6 +58,7 @@ allocations(kf, u, y) = (step!(kf, u, y); @allocated step!(kf, u, y))
     probq = problem(masses, [sys.u], [sys.q, sys.y], [sys.w])
     check_structure(probq)
     @test nonlinear_dimensions(probq) == (dynamics = 2, outputs = 1)
+    @test issorted(iszero.(row) for row in eachrow(partially_linear_model(probq).dynamics.L(SA[0.0], probq.p, 0.0)))
     @test partially_linear_model(probq).outputs.D === nothing
 
     # Conditions, products, noise that enters nonlinearly, time-varying functions, array-valued variables and parameters
@@ -253,7 +255,7 @@ end
             sys === cart7 && continue
             @test forward_trajectory(kf, inputs, yc).ll ≈ forward_trajectory(get_filter(probs, DirectionalMUKF; discretization), inputs, yc).ll
         end
-        sys === cart7 && @test forward_trajectory(get_filter(probd, DirectionalMUKF), inputs[1:20], yc[1:20]).ll ≈ forward_trajectory(get_filter(probd, UnscentedKalmanFilter), inputs[1:20], yc[1:20]).ll rtol = 0.02
+        sys === cart7 && @test forward_trajectory(get_filter(probd, DirectionalMUKF), inputs[1:20], yc[1:20]).ll ≈ forward_trajectory(get_filter(probd, UnscentedKalmanFilter), inputs[1:20], yc[1:20]).ll atol = 0.05
     end
 end
 
@@ -295,6 +297,10 @@ end
         @test T*V' ≈ L rtol = 100eps(float(eltype(L)))
         @test size(V, 2) == max(1, rank(float.(L); rtol = 1e-14 + 10*(eltype(L) === Float32)*eps(Float32)))
     end
+    # The basis is differentiable, also if the directions depend on the parameter, and is the same for dual numbers
+    L(a) = SA[1.0 a 0; 0 1 1; 1 a 0]
+    V = ForwardDiff.jacobian(a -> directions(L(a[1]))[1], SA[0.6])
+    @test vec(V) ≈ vec(directions(L(0.6 + 1e-6))[1] - directions(L(0.6 - 1e-6))[1])/2e-6 rtol = 1e-6
     # The parameter ζ1 has the same name as a generated variable without gensym, and a direction vanishes for a = 0
     @component function Coinciding(; name)
         pars = @parameters a=0.0 ζ1=2.0
