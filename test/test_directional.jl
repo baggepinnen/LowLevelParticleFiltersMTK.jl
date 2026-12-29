@@ -513,8 +513,20 @@ end
         [norm(r), norm(r[1:2]), sum(abs2, A*r)], [sum(r), dot(c, r), dot(r, A*r)], cross(r, A*r), [ifelse(k > 1, (A*r)[1], 0.0), 0.1r[1], h*r[2]]])
     check(rotation([r[1], r[2]])*[0, 0, h]; n = 3)         # Function that returns an array, elements that are not used are included
     check([norm2(A*r), 0.1r[2], sin(r[i])]; n = 3)    # Index that is a parameter
-    prob = check(A*r + rotation([r[1], r[2]])*c; n = 2, static = false)
-    @test partially_linear_model(prob).dynamics.M(SA[0.3], prob.p, 0.0) isa Matrix{Float64}
+    check(A*r + rotation([r[1], r[2]])*c; n = 2, static = false)
+    check([((r*c')/A)[2, 1], ((r*c')/A)[1, 2], 0.1r[1]]; n = 3) # Right division is a nonlinear function of all elements
+    # The analysis of the branches of ifelse does not affect the argument of sin
+    prob = check([ifelse(k > 0, u*r[2], r[2]), sin(u*r[2]), 0.1r[1]]; n = 1)
+    @test nonlinear_dimensions(prob; input_dependent_A = true).dynamics == 1
+    # A matrix the elements of which are divided between several functions
+    n = LowLevelParticleFiltersMTK.MAX_ELEMENTS ÷ 10
+    @variables q(t)[1:n]=0.1ones(n)
+    F = k*sin.(q) - q
+    @named large = System([[D(q[j]) ~ F[j] + (j == 1)*(u + w) for j in 1:n]; y ~ sum(q)], t, [q, u, w, y], [k])
+    s = complete(large)
+    probl = problem(large, [s.u], [s.y], [s.w]; static = false)
+    check_structure(probl)
+    @test partially_linear_model(probl).dynamics.M isa LowLevelParticleFiltersMTK.AssembledMatrix
 end
 
 struct Boxed

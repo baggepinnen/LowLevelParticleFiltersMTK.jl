@@ -155,6 +155,8 @@ end
 # array expressions, and factors that do not depend on the state are not expanded. In contrast, Symbolics.scalarize expands all
 # subexpressions, and results in expressions whose size increases rapidly with the size of the arrays
 _isarray(a) = SymbolicUtils.symtype(a) <: AbstractArray
+_isreal(a) = eltype(SymbolicUtils.symtype(a)) <: Real
+_has_size(a) = !(SymbolicUtils.shape(a) isa SymbolicUtils.Unknown)
 _product(factors) = length(factors) == 1 ? factors[1] : unwrap(prod(Symbolics.wrap, factors))
 _add(terms) = isempty(terms) ? Symbolics.COMMON_ZERO : SymbolicUtils.add_worker(SymbolicUtils.SymReal, terms)
 _element(a, i, j) = ndims(a) == 1 ? a[i] : a[i, j]
@@ -164,8 +166,9 @@ const ELEMENTWISE = Any[+, -, *, /, broadcast, adjoint, transpose, getindex, ife
 function _is_elementwise(e)
     e = SymbolicUtils.unwrap_const(e)
     e isa AbstractArray && return true
-    SymbolicUtils.iscall(e) || return false
+    SymbolicUtils.iscall(e) && _has_size(e) || return false
     op = SymbolicUtils.operation(e)
+    op === (/) && return !_isarray(SymbolicUtils.arguments(e)[2])
     op isa Union{SymbolicUtils.Mapper,SymbolicUtils.Mapreducer} || any(o -> o === op, ELEMENTWISE)
 end
 
@@ -181,17 +184,17 @@ function expand_call(::typeof(getindex), args, depends_on_z)
     _is_elementwise(args[1]) && all(i -> i isa Integer, inds) || return nothing
     _expand_element(args[1], CartesianIndices(size(args[1]))[inds...], depends_on_z)
 end
-expand_call(::typeof(*), args, depends_on_z) = any(_isarray, args) ? _expand_product(args, 1, 1, depends_on_z) : nothing
+expand_call(::typeof(*), args, depends_on_z) = any(_isarray, args) && all(_has_size, args) ? _expand_product(args, (), depends_on_z) : nothing
 function expand_call(::typeof(dot), args, depends_on_z)
-    all(_isarray, args) && count(depends_on_z, args) == 1 || return nothing # A nonlinear function otherwise
-    _add([args[1][i] * args[2][i] for i in 1:length(args[1])])
+    all(a -> _isarray(a) && _isreal(a) && _has_size(a), args) && count(depends_on_z, args) == 1 || return nothing # A nonlinear function otherwise
+    _add([args[1][i] * args[2][i] for i in CartesianIndices(size(args[1]))])
 end
 function expand_call(::typeof(norm), args, depends_on_z)
-    length(args) == 1 || return nothing
+    length(args) == 1 && _has_size(args[1]) || return nothing
     unwrap(sqrt(Symbolics.wrap(_add([abs2(args[1][i]) for i in CartesianIndices(size(args[1]))]))))
 end
 function expand_call(op::SymbolicUtils.Mapreducer, args, depends_on_z)
-    length(args) == 1 && op.init === nothing || return nothing
+    length(args) == 1 && op.init === nothing && _has_size(args[1]) || return nothing
     terms = [unwrap(op.f(Symbolics.wrap(args[1][i]))) for i in CartesianIndices(size(args[1]))]
     op.reduce in (+, Base.add_sum) ? _add(terms) : unwrap(reduce(op.reduce, Symbolics.wrap.(terms)))
 end
@@ -200,15 +203,15 @@ function _expand_element(a, I, depends_on_z)
     value = SymbolicUtils.unwrap_const(a)
     value isa AbstractArray && return unwrap(value[I])
     op, args = SymbolicUtils.operation(a), SymbolicUtils.arguments(a)
-    i, j = (Tuple(I)..., 1)
     if op === (+)
         _add([b[I] for b in args])
     elseif op === (*)
-        _expand_product(args, i, j, depends_on_z)
-    elseif op === (-) || op === ifelse || op === (/) && !_isarray(args[2])
+        _expand_product(args, Tuple(I), depends_on_z)
+    elseif op === (-) || op === ifelse || op === (/)
         unwrap(op((Symbolics.wrap(_isarray(b) ? b[I] : b) for b in args)...))
     elseif op === adjoint || op === transpose
-        _element(args[1], j, i)
+        element = _element(args[1], I[2], I[1])
+        op === adjoint && !_isreal(args[1]) ? unwrap(conj(Symbolics.wrap(element))) : element
     elseif op === broadcast
         elements = map(args[2:end]) do b # Dimensions of size 1 are extended
             _isarray(b) ? b[(size(b, k) == 1 ? 1 : I[k] for k in 1:ndims(b))...] : b
@@ -227,12 +230,13 @@ function _expand_element(a, I, depends_on_z)
     end
 end
 
-# Element i, j of a product of scalars and arrays
-function _expand_product(args, i, j, depends_on_z)
+# The element with indices I of a product of scalars and arrays
+function _expand_product(args, I, depends_on_z)
     scalars, arrays = filter(!_isarray, args), filter(_isarray, args)
     if length(arrays) == 1
-        element = _element(arrays[1], i, j)
+        element = arrays[1][I...]
     else
+        i, j = (I..., 1, 1)
         k = something(findfirst(depends_on_z, arrays), length(arrays))
         k = clamp(k - 1, 1, length(arrays) - 1) # The leading factors that do not depend on the state form one matrix
         A, B = _product(arrays[1:k]), _product(arrays[k+1:end])
@@ -252,7 +256,7 @@ Decompose `e = row'z + offset + nonlinear`, where `offset` does not depend on `z
 """
 function extract!(s::Extraction, e, excluded = s.depends_on_signals, functions = nothing)
     e = unwrap(e)
-    get!(() -> _extract!(s, e, excluded, functions), s.extracted, (e, functions === nothing))
+    get!(() -> _extract!(s, e, excluded, functions), s.extracted, (e, functions === nothing, excluded))
 end
 function _extract!(s, e, excluded, functions)
     row = zeros(Num, length(s.z))
@@ -324,41 +328,39 @@ end
 
 _contains_operation(f, exprs) = any(AnySubexpression(e -> SymbolicUtils.iscall(e) && f(SymbolicUtils.operation(e))), exprs)
 
-# Function (args..., u, p, t) that returns an array, the elements of which are computed by one or several functions that operate in-place
-struct AssembledArray{F,N} <: Function
-    parts::F # Tuple of indices => function
-    size::NTuple{N,Int}
+# Function (args..., u, p, t) that returns a matrix, the nonzero elements of which are computed by several functions
+struct AssembledMatrix <: Function
+    parts::Vector{Any} # indices => function
+    size::Tuple{Int,Int}
 end
-function (f::AssembledArray)(args::Vararg{Any,N}) where N
-    out = zeros(float(mapreduce(_numeric_eltype, promote_type, args)), f.size)
-    foreach(f.parts) do (inds, part!)
-        values = similar(out, length(inds))
-        part!(values, args...)
-        out[inds] = values
+function (f::AssembledMatrix)(args...)
+    values = [part(args...) for (_, part) in f.parts]
+    out = zeros(float(mapreduce(eltype, promote_type, values; init = Bool)), f.size)
+    for ((inds, _), v) in zip(f.parts, values)
+        out[inds] = v
     end
     out
 end
 
-# Compile a function (args..., u, p, t) that evaluates the array ex of expressions. The compilation time of a function that creates a
-# large array from its elements is long. If static = false, the elements are therefore written to an existing array, and the nonzero
-# elements of a matrix are divided between several functions
+# Compile a function (args..., u, p, t) that evaluates the array ex of expressions. The compilation time of a function that creates an
+# array increases rapidly with the size of the array, the elements of a large matrix are therefore divided between several functions
+const MAX_ELEMENTS = 200
 function generate_function(iosys, ex, args, u, ps, t; static)
-    static && return _generate_function(iosys, ex, args, u, ps, t; static)[1]
+    static || ex isa AbstractVector || length(ex) <= MAX_ELEMENTS || return _generate_matrix(iosys, ex, args, u, ps, t)
+    _generate_function(iosys, ex, args, u, ps, t; static)
+end
+function _generate_matrix(iosys, ex, args, u, ps, t)
     inds = findall(!_is_zero, vec(ex))
-    maxlength = ex isa AbstractMatrix ? 200 : max(length(ex), 1) # A vector is not divided, since the elements have common subexpressions
-    parts = map(Iterators.partition(inds, maxlength)) do i
-        i => _generate_function(iosys, vec(ex)[i], args, u, ps, t; static)[2]
-    end
-    AssembledArray(Tuple(parts), size(ex))
+    AssembledMatrix([i => _generate_function(iosys, vec(ex)[i], args, u, ps, t; static = false) for i in Iterators.partition(inds, MAX_ELEMENTS)], size(ex))
 end
 function _generate_function(iosys, ex, args, u, ps, t; static)
     similarto = static ? SArray : Array
-    ModelingToolkit.is_split(iosys) || return Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto, cse = true)
+    ModelingToolkit.is_split(iosys) || return Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto, cse = true)[1]
     # The parameter object is of type MTKParameters, which consists of one buffer for each kind of parameter
     buffers = ModelingToolkitBase.reorder_parameters(iosys, with_initial_parameters(iosys, ps))
     p_start = length(args) + 2
-    fs = ModelingToolkitBase.build_function_wrapper(iosys, unwrap.(ex), map(a -> unwrap.(a), args)..., u, buffers..., t; p_start, p_end = p_start + length(buffers) - 1, output_type = similarto)
-    map(ModelingToolkitBase.eval_or_rgf, fs)
+    f, _ = ModelingToolkitBase.build_function_wrapper(iosys, unwrap.(ex), map(a -> unwrap.(a), args)..., u, buffers..., t; p_start, p_end = p_start + length(buffers) - 1, output_type = similarto)
+    ModelingToolkitBase.eval_or_rgf(f)
 end
 
 function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_dependent = false)
