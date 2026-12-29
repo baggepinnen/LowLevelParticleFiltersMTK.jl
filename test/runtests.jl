@@ -251,6 +251,14 @@ end
     @test prob.g(args...) ≈ EstimatedOutput(ekf, prob, prob.outputs)(args...) ≈ [25*3 + 0.2]
 end
 
+@testset "compiled model with additional inputs" begin
+    @parameters a=1.0
+    @variables x(t)=0 u(t) w(t) y(t)
+    @named model = System([D(x) ~ -a*x + u + w, y ~ x], t, [x, u, w, y], [a])
+    compiled = mtkcompile(model; inputs = [u, w], outputs = [y], split = false)
+    @test_throws "compiled with the inputs w(t)" StateEstimationProblem(compiled, [u], [y]; disturbance_inputs = Num[], df, dg, discretization, Ts)
+end
+
 @testset "linear" begin
     @info "Testing linear"
     include("test_linear.jl")
