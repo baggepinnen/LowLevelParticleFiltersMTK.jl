@@ -78,5 +78,28 @@ using Plots
 plot(fsole, size=(1000, 1000))
 plot!(fsole.t, reduce(hcat, x)')
 
-
-
+@testset "parametric matrices with split = true" begin
+    @parameters a=2.0 b=3.0
+    @variables x(t)=4 z(t)=0 u(t) w(t) y(t)
+    @named linear = System([D(x) ~ -a*x + z + b*u + 2w, D(z) ~ -b*z + a*w, y ~ Initial(x)*x + b*u + a*w], t, [x, z, u, w, y], [a, b, Initial(x)])
+    parametric = (; parametricA = true, parametricB = true, parametricC = true, parametricD = true, parametricR1 = true, parametricR2 = true)
+    filter(; kwargs...) = KalmanFilter(complete(linear), [u], [y]; disturbance_inputs = [w], R1, R2, Ts, parametric..., kwargs...)
+    @test_throws "split = true" filter(split = false)
+    for discretize in (false, true), init in (false, true)
+        (; kf, x_sym, iosys) = filter(; discretize, init)
+        order = [findfirst(isequal(v), x_sym) for v in (x, z)] # The order of x and z in the state
+        p2 = ModelingToolkit.setp_oop(iosys, [a, b, Initial(x)])(kf.p, [5.0, 6.0, 7.0])
+        for (p, (a, b, x0)) in ((kf.p, (2, 3, 4)), (p2, (5, 6, 7)))
+            args = SA[0.1, 0.2], SA[0.3], p, 0.0
+            AB = [-a 1 b; 0 -b 0; 0 0 0]
+            discretize && (AB = exp(Ts*AB))
+            Bw = [2; a;;]
+            @test kf.A(args...)[order, order] ≈ AB[1:2, 1:2]
+            @test kf.B(args...)[order, :] ≈ AB[1:2, 3:3]
+            @test kf.C(args...)[:, order] ≈ [x0 0]
+            @test kf.D(args...) ≈ [b;;]
+            @test kf.R1(args...)[order, order] ≈ Bw*R1*Bw'
+            @test kf.R2(args...) ≈ R2 + a^2*R1
+        end
+    end
+end
