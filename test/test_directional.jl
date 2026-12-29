@@ -517,6 +517,32 @@ end
     @test partially_linear_model(prob).dynamics.M(SA[0.3], prob.p, 0.0) isa Matrix{Float64}
 end
 
+struct Boxed
+    value
+end
+boxed(x) = Boxed(x)
+unboxed(b::Boxed) = tanh(b.value)
+@register_symbolic boxed(x)::Boxed
+@register_symbolic unboxed(b::Boxed)
+@testset "provided directions for a model with unsupported structure" begin
+    @variables x1(t)=0 x2(t)=0 u(t)=0 w(t) y(t)
+    models = map((identity, z -> unboxed(boxed(z)))) do g
+        @named model = System([D(x1) ~ -unboxed(boxed(x1)) + u + w, D(x2) ~ x1 - x2, y ~ g(x2)], t, [x1, x2, u, w, y], [])
+        s = complete(model)
+        problem(model, [s.u], [s.y], [s.w])
+    end
+    V = SA[1.0; 0.0; 0.0;;]
+    for (prob, model) in zip(models, (LinearMeasurementModel, DirectionalMeasurementModel))
+        err = try get_filter(prob, DirectionalMUKF) catch e; e end
+        @test err isa UnsupportedModelError
+        @test occursin("boxed", sprint(showerror, err)) && length(sprint(showerror, err)) < 600
+        kf, ukf = get_filter(prob, DirectionalMUKF; V), get_filter(prob, UnscentedKalmanFilter)
+        @test kf.measurement_model isa model
+        _, _, y = simulate(ukf, inputs)
+        @test forward_trajectory(kf, inputs, y).ll ≈ forward_trajectory(ukf, inputs, y).ll rtol = 1e-2
+    end
+end
+
 @testset "unsupported models" begin
     @component function Algebraic(; name)
         vars = @variables x(t)=1 z(t) u(t)=0 w(t) y(t)

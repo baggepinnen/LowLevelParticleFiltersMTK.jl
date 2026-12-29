@@ -115,6 +115,7 @@ The arguments of ``φ`` are the largest subexpressions that are affine in the st
 - Expressions are not simplified. A linear expression that is written as a nonlinear one, such as `(x + 1)^2 - x^2`, is treated as nonlinear.
 - Differentiation with ForwardDiff with respect to parameters that enter ``A`` is supported with the default discretization. With `SeeToDee.StrangSplitting` and `SeeToDee.ExponentialEuler`, it requires a method of the matrix exponential for dual numbers, see the [documentation of SeeToDee](https://baggepinnen.github.io/SeeToDee.jl/dev/partially_linear/).
 - Static arrays are used if the problem is created with `static = true`, which is the default. For models with a large state dimension, use `static = false` to reduce the compilation time. The execution time per step is then longer, in particular for `SeeToDee.StrangSplitting`.
+- If the structure of the dynamics cannot be determined, provide the directions using the argument `V`, see [Discretization and approximate directions](@ref) for a method to compute them. The structure of the dynamics is then not used. If the structure of the outputs cannot be determined either, sigma points in all directions of the state space are used for the measurement update.
 - A model that is nonlinear in all directions is supported, but the number of sigma points is then the same as for the `UnscentedKalmanFilter`.
 
 See [`get_filter`](@ref) for all options.

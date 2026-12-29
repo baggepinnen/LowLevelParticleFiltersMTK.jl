@@ -512,9 +512,25 @@ _default_weights(n) = n <= 3 ? MerweParams(α = 1.0, β = 0.0, κ = 3.0 - n) : T
 _columns(M::StaticMatrix, ::Val{first}, ::Val{n}) where {first,n} = M[:, StaticArrays.SUnitRange{first,n}()]
 _columns(M, ::Val{first}, ::Val{n}) where {first,n} = M[:, first:first+n-1]
 
-function _measurement_model(prob, model, p)
+# The structure of the outputs, or nothing if it cannot be determined
+function output_model(prob)
+    static = mean(prob.d0) isa StaticVector
+    y = check_outputs(prob)
+    @lock prob.structure.lock get!(prob.structure.models, (:output_model, static)) do
+        x, u = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs))
+        try
+            PartiallyLinearFunction(y, x, u, prob.ps, unwrap(ModelingToolkit.get_iv(prob.iosys)); prob.iosys, static)
+        catch e
+            e isa UnsupportedModelError || rethrow()
+            nothing
+        end
+    end
+end
+
+function _measurement_model(prob, f, p)
     (; nx, nu, ny) = prob
-    f = model.outputs
+    # All directions of the state space are used if the structure is unknown
+    f === nothing && return LowLevelParticleFilters.DirectionalMeasurementModel(prob.g, prob.dg.Σ; ny, V = one(prob.d0.Σ), weight_params = _default_weights(nx))
     u0 = zeros(SVector{nu})
     if f.D !== nothing
         D = nu == 0 ? 0 : f.D(u0, p, 0.0)
@@ -534,31 +550,35 @@ Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that u
 - By default, the discretized dynamics `prob.f` are used, i.e., the same dynamics as for the other filters. The number of directions is that of the continuous-time dynamics, and the directions are computed for the center of the sample interval, which is an approximation intended for accurate discretization methods, such as `SeeToDee.Rk4`. The neglected part of the nonlinearity in general decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics, and is taken into account by linearization, using the Jacobian of the dynamics.
 - `discretization`: An integrator for partially linear dynamics that preserves the number of nonlinear directions, `SeeToDee.StrangSplitting` or `SeeToDee.ExponentialEuler`. This makes the propagation consistent with the discretized dynamics, and no Jacobian is computed. In general, any function `discretization(φ, A, B, V, Ts; c, Bw, W)` that returns dynamics that can be passed to `DirectionalMUKF` without the argument `V`.
 - `input_dependent_A`: Include products of state variables and functions of inputs or time in the linear part. This may reduce the number of sigma points, but the matrix exponential is computed in each time step. Only used together with `discretization`.
-- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones if the default discretization is used, e.g., computed by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
+- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones if the default discretization is used. The structure of the dynamics is not determined in this case, and the filter can be used also if it cannot be determined. The matrix is computed, e.g., by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
 
 The matrices of the linear part, and the directions, are computed from the parameters `p` when the filter is created. To change the parameters, create a new filter, e.g., `get_filter(remake(prob; p), DirectionalMUKF; ...)`. The symbolic analysis is performed only once for each problem.
 
 # Other options
-Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`. Otherwise, a `DirectionalMeasurementModel` is used. The default `weight_params` of the unscented transform represent the second and fourth moments of a Gaussian distribution along the axes in which the sigma points are placed if the number of directions is at most three, and are otherwise equal. `kwargs` are passed to the filter constructor.
+Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`. Otherwise, a `DirectionalMeasurementModel` is used, with sigma points in all directions if `V` is provided and the structure of the outputs cannot be determined. The default `weight_params` of the unscented transform represent the second and fourth moments of a Gaussian distribution along the axes in which the sigma points are placed if the number of directions is at most three, and are otherwise equal. `kwargs` are passed to the filter constructor.
 """
 function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
     input_dependent_A && discretization === nothing && throw(ArgumentError("input_dependent_A requires the argument discretization."))
     V === nothing || discretization === nothing || throw(ArgumentError("The argument V must be omitted if discretization is provided, since the directions are computed by the integrator."))
     (; nx, nu, nw, Ts) = prob
+    if V !== nothing # The structure of the dynamics is not required
+        prob.na == 0 || unsupported("The model contains $(prob.na) algebraic equation(s).")
+        measurement_model = get(() -> _measurement_model(prob, output_model(prob), p), kwargs, :measurement_model)
+        return DirectionalMUKF{false,true}(; dynamics = prob.f, V, R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p),
+            names = SignalNames(prob.names, "DirectionalMUKF"), weight_params = _default_weights(size(V, 2)), kwargs..., measurement_model)
+    end
     model = partially_linear_model(prob; input_dependent_A)
     f = model.dynamics
     u0 = zeros(SVector{nu})
     xcols(M) = _columns(M, Val(1), Val(nx))
     wcols(M) = _columns(M, Val(nx + 1), Val(nw))
     Vc, T = _independent_directions(f.L(u0, p, 0.0))
-    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p), names = SignalNames(prob.names, "DirectionalMUKF"))
+    common = (; measurement_model = _measurement_model(prob, model.outputs, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p), names = SignalNames(prob.names, "DirectionalMUKF"))
     if discretization === nothing
-        if V === nothing
-            # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
-            # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
-            M = f.M(u0, p, 0.0)
-            V = Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
-        end
+        # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
+        # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
+        M = f.M(u0, p, 0.0)
+        V = Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
         return DirectionalMUKF{false,true}(; dynamics = prob.f, V, weight_params = _default_weights(size(V, 2)), common..., kwargs...)
     end
     if input_dependent_A
