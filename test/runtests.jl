@@ -267,6 +267,8 @@ end
     @test_throws "`dg` has dimension 2, but the number of outputs is 1" make(; dg = noise(2))
     @test_throws "`df` has dimension 2" remake(prob; df = noise(2))
     @test_throws "`dg` has dimension 2" remake(prob; dg = noise(2))
+    @test_throws "has size (1, 2)" remake(prob; df = SimpleMvNormal(SA[0.0], SA[1.0 1.0]))
+    @test remake(prob; df = SimpleMvNormal(SA[0.0], 1.0I)) isa StateEstimationProblem
 end
 
 @testset "noise covariance of the ExtendedKalmanFilter" begin

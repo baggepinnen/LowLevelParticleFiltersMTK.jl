@@ -63,16 +63,18 @@ StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., S
 const MAX_STATIC_OUTPUTS = 10
 use_static_output(ny) = 0 < ny <= MAX_STATIC_OUTPUTS
 
-_noise_dimension(d) = hasproperty(d, :Σ) ? size(d.Σ, 1) : d isa MultivariateDistribution ? length(d) : nothing
-
 # The dimensions are verified, since the UnscentedKalmanFilter accepts a noise covariance matrix of any size
+function check_noise_dimension(name, d, n, of, hint = "")
+    d isa Union{Distribution, SimpleMvNormal} || return
+    length(d) == n || throw(ArgumentError("The distribution `$name` has dimension $(length(d)), but the number of $of is $n.$hint"))
+    if hasproperty(d, :Σ) && d.Σ isa AbstractMatrix && size(d.Σ) != (n, n)
+        throw(ArgumentError("The covariance matrix of the distribution `$name` has size $(size(d.Σ)), but the number of $of is $n."))
+    end
+end
 function check_noise_dimensions(df, dg, nw, ny)
-    n = _noise_dimension(df)
-    n === nothing || n == nw || throw(ArgumentError("The distribution `df` has dimension $n, but the number of disturbance inputs is $nw. `df` is the distribution of the `disturbance_inputs`, not of the state." *
-        (nw == 0 ? " A model without disturbance inputs has no dynamics noise: add a disturbance input to each equation that is subject to noise, or provide a distribution of dimension 0, `SimpleMvNormal(SMatrix{0,0,Float64}())`." : "")))
-    n = _noise_dimension(dg)
-    n === nothing || n == ny || ny == 0 || throw(ArgumentError("The distribution `dg` has dimension $n, but the number of outputs is $ny."))
-    nothing
+    check_noise_dimension(:df, df, nw, "disturbance inputs", " `df` is the distribution of the `disturbance_inputs`, not of the state." *
+        (nw == 0 ? " A model without disturbance inputs has no dynamics noise: add a disturbance input to each equation that is subject to noise, or provide a distribution of dimension 0, `SimpleMvNormal(SMatrix{0,0,Float64}())`." : ""))
+    ny == 0 || check_noise_dimension(:dg, dg, ny, "outputs") # Without outputs, dg is not used
 end
 
 function solve_initialization(initprob)
@@ -522,12 +524,12 @@ Instantiate a filter from a state-estimation problem. `kwargs` are sent to the f
 The parameter object `p` is stored in the filter and defaults to `prob.p`. If `R1` of the `ExtendedKalmanFilter` is constant, `p` is also used to compute it. The keyword `p` does not affect the initial-state distribution `prob.d0`, from which the filter takes the numeric type of its internal state. If `p` contains, e.g., `ForwardDiff.Dual` numbers, use `get_filter(remake(prob; p), ...)` instead, see [`remake`](@ref).
 
 The dynamics noise covariance matrix of the `ExtendedKalmanFilter` is ``R_1 = B_w Σ_w B_w^T``, where ``B_w = ∂f/∂w`` is the Jacobian of the discretized dynamics with respect to the disturbance inputs `w`, and ``Σ_w`` is the covariance of `prob.df`. The argument `constant_R1` determines when `R1` is computed:
-- `nothing` (default): Once if the equations of the model imply that ``B_w`` depends on parameters only, otherwise in each time step.
+- `nothing` (default): Once if the equations of the model imply that ``B_w`` depends on parameters only, otherwise in each time step. The discretization is assumed to be the same for all states and inputs.
 - `true`: Once, at the mean of `prob.d0` and `u = 0`. This reduces the time per step, but is an approximation if ``B_w`` depends on the state, the input or time. ``B_w`` includes the propagation of the disturbance through the dynamics during the sample interval, and is therefore not constant for most nonlinear models, even if the disturbance is added to a derivative.
 - `false`: In each time step.
 The field `R1` of the filter is a matrix if it is computed once, otherwise a function `R1(x, u, p, t)`. Functions that require a matrix, such as `autotune_covariances`, require `constant_R1 = true`.
 
-The `UnscentedKalmanFilter` propagates the disturbance inputs through the dynamics using augmented sigma points, its `R1` is the covariance of `prob.df`, of size `nw × nw`. Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`, unless options of the unscented measurement update (`innovation`, `mean`, `cov` or `cross_cov`) are provided.
+The `UnscentedKalmanFilter` propagates the disturbance inputs through the dynamics using augmented sigma points, its `R1` is the covariance of `prob.df`, of size `nw × nw`. Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`, unless options of the unscented measurement update (`innovation`, `mean`, `cov`, `cross_cov`, `ne` or `static`) are provided to `get_filter`. Such options can be passed to `correct!` only if they are also provided here.
 
 Use the `DAEUnscentedKalmanFilter` for models with algebraic equations. See [Dynamics noise](@ref) for the relation between `prob.df` and the noise of the state for each filter.
 """
@@ -548,6 +550,9 @@ function linear_output_matrices(prob)
     static = mean(prob.d0) isa StaticVector
     @lock prob.structure.lock get!(prob.structure.models, (:linear_output_matrices, static)) do
         prob.ny > 0 || return nothing
+        # Initial values are a part of the parameter object only if split = true
+        is_split = ModelingToolkit.is_split(prob.iosys)
+        !is_split && _contains_operation(op -> op isa ModelingToolkit.Initial, y) && return nothing
         x, u = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs))
         t = unwrap(ModelingToolkit.get_iv(prob.iosys))
         signals = depends_on([u; t])
@@ -579,7 +584,7 @@ function get_filter(prob::StateEstimationProblem, ::Type{UnscentedKalmanFilter};
     # The options of the unscented measurement update have no effect with a LinearMeasurementModel
     sigma_points = any(in((:innovation, :mean, :cov, :cross_cov, :ne, :static)), keys(kwargs))
     matrices = sigma_points ? nothing : linear_output_matrices(prob)
-    noise = matrices === nothing ? (prob.g, prob.df.Σ, prob.dg.Σ) : (LinearMeasurementModel(matrices..., prob.dg.Σ; prob.ny), prob.df.Σ)
+    noise = matrices === nothing ? (prob.g, prob.df.Σ, prob.dg.Σ) : (LinearMeasurementModel(map(M -> M isa Array ? copy(M) : M, matrices)..., prob.dg.Σ; prob.ny), prob.df.Σ)
     UnscentedKalmanFilter{false,false,true,false}(prob.f, noise..., prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "UKF"), kwargs...)
 end
 
