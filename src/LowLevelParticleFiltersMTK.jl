@@ -846,7 +846,7 @@ Construct a Kalman filter for a linear MTK ODESystem. No check is performed to v
 - `σ0`: The standard deviation of the initial state. This is used when `x0map` is not provided.
 - `init`: If `true`, the initial state is computed using an initialization problem. If `false`, the initial state is computed using the `get_u0` function.
 - `static`: If `true`, static arrays are used for the state and covariance matrix. This can improve performance for small systems.
-- `split`: Passed to `mtkcompile`, see the documentation there.
+- `split`: Passed to `mtkcompile`, see the documentation there. If `true` (default), the parameter object `p` is of type `ModelingToolkit.MTKParameters`, which is required if the matrices depend on the initial value of a variable, `Initial(x)`. If `false`, it is a tuple or a vector.
 - `simplify`: Passed to `mtkcompile`, see the documentation there.
 - `discretize`: If `true`, the system is discretized using zero-order hold. If `false`, matrices/functions are generated for the continuous-time system, in which case the user must handle discretization themselves (filtering with a continuous-time system without discretization will yield nonsensical results).
 - `parametric_A`: If `true`, the `A` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
@@ -885,7 +885,9 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     Bw = BBw[:, length(inputs)+1:end]
     D = DDw[:, 1:length(inputs)]
     Dw = DDw[:, length(inputs)+1:end]
-    ps = setdiff(parameters(iosys), all_inputs)
+    # If elements of an array are inputs, the array is a parameter of iosys
+    input_arrays = [SymbolicUtils.arguments(v)[1] for v in Symbolics.unwrap.(all_inputs) if _is_array_element(v)]
+    ps = setdiff(parameters(iosys), all_inputs, input_arrays)
     x_sym = unknowns(iosys)
     function really_unwrap(x)
         r = Symbolics.unwrap(x)
@@ -893,6 +895,9 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     end
 
     mats = (; A, B, C, D, Bw, Dw)
+    if !split && any(M -> _contains_operation(op -> op isa ModelingToolkit.Initial, M), mats)
+        throw(ArgumentError("The matrices depend on the initial value of a variable, `Initial(x)`, which requires `split = true`."))
+    end
     constantA = !has_vars(A)
     constantB = !has_vars(B)
     constantC = !has_vars(C)
@@ -943,12 +948,24 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
         initsol = solve(initprob)
         # Read parameters from the solution, not the problem: initialization may solve
         # for parameter values, in which case initprob.ps[p] returns the pre-solve guess.
-        p = Tuple(initsol.ps[p] for p in ps)
+        if split
+            values = Dict(pi => initsol.ps[pi] for pi in parameters(iosys))
+            p = ModelingToolkit.ODEProblem(iosys, merge(op, values), (0.0, Ts); warn_initialize_determined).p
+        else
+            p = Tuple(initsol.ps[p] for p in ps)
+        end
         x0 = SVector{nx}(initsol[x_sym])
+        if split # The initial state may be determined by the initialization equations
+            p = ModelingToolkit.setp_oop(iosys, ModelingToolkit.Initial.(x_sym))(p, x0)
+        end
     else
         x0 = SVector{nx}(ModelingToolkit.get_u0(iosys, op))
-        p0 = ModelingToolkit.get_p(iosys, op; split)
-        p = tuplify && p0 isa AbstractVector ? tuple((p0)...) : p0
+        if split # The parameter object includes the initial values, which are not set by get_p
+            p = ModelingToolkit.ODEProblem(iosys, op, (0.0, Ts); warn_initialize_determined).p
+        else
+            p0 = ModelingToolkit.get_p(iosys, op; split)
+            p = tuplify && p0 isa AbstractVector ? tuple((p0)...) : p0
+        end
     end
 
     if dists
@@ -965,8 +982,10 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     force_SA = static
     expression=Val{false}
     t = ModelingToolkit.get_iv(iosys)
-    Afun  = Symbolics.build_function(A,  x_sym, inputs, ps, t; force_SA, expression)[1]
-    Bfun = Symbolics.build_function(B, x_sym, inputs, ps, t; force_SA, expression)[1]
+    # A function (x, u, p, t) that evaluates the matrix M. The parameter object is of type MTKParameters if split = true
+    build(M) = isempty(M) ? Returns(static ? zeros(SMatrix{size(M)...}) : zeros(size(M))) : split ? generate_function(iosys, M, (x_sym,), inputs, ps, t; static) : Symbolics.build_function(M, x_sym, inputs, ps, t; force_SA, expression)[1]
+    Afun = build(A)
+    Bfun = build(B)
     # Build a function that returns the augmented continuous-time matrix [A B; 0 0]
     # numerically; the matrix exponential is then taken at runtime on the numeric matrix.
     # (Calling Base.exp on a Matrix{Num} dispatches to LinearAlgebra's matrix exponential,
@@ -974,7 +993,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     # Only build this when discretization is requested -- the symbolic build is wasted
     # work otherwise and can be slow for non-trivial systems.
     if discretize
-        ABaugfun = Symbolics.build_function(Num.([A B; zeros(nu, nx+nu)]), x_sym, inputs, ps, t; force_SA, expression)[1]
+        ABaugfun = build(Num.([A B; zeros(nu, nx+nu)]))
         discABfun = (x,u,p,t) -> Base.exp(Ts * ABaugfun(x,u,p,t))
     end
 
@@ -1003,52 +1022,40 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
         B = really_unwrap.(B)
     end
     if parametricC
-        Cfun = Symbolics.build_function(C, x_sym, inputs, ps, t; force_SA, expression)[1]
+        Cfun = build(C)
         C = Cfun
     else
         C = really_unwrap.(C)
     end
     if parametricD
-        Dfun = Symbolics.build_function(D, x_sym, inputs, ps, t; force_SA, expression)[1]
+        Dfun = build(D)
         D = Dfun
     else
         D = really_unwrap.(D)
     end
+    Rw = R1 # The covariance matrix of the disturbance inputs
     if parametricR1
-        Bwfun = Symbolics.build_function(Bw, x_sym, inputs, ps, t; force_SA, expression)[1]
-        R1 = let R1=R1
-            function (x,u,p,t)
-                Bwi = Bwfun(x,u,p,t)
-                Bwi * R1 * Bwi'
-            end
+        Bwfun = build(Bw)
+        R1 = function (x,u,p,t)
+            Bwi = Bwfun(x,u,p,t)
+            Bwi * Rw * Bwi'
         end
     else
         Bw = really_unwrap.(Bw)
-        R1 = Bw * R1 * Bw'
+        R1 = Bw * Rw * Bw'
     end
     if parametricR2
-        Dwfun = Symbolics.build_function(Dw, x_sym, inputs, ps, t; force_SA, expression)[1]
-        R2 = let R1=R1, R2=R2
-            if parametricR1
-                function (x,u,p,t)
-                    Dwi = Dwfun(x,u,p,t)
-                    R2 + Dwi * R1(x,u,p,t) * Dwi'
-                end
-            else
-                function (x,u,p,t)
-                    Dwi = Dwfun(x,u,p,t)
-                    R2 + Dwi * R1 * Dwi'
-                end
+        Dwfun = build(Dw)
+        R2 = let R2=R2
+            function (x,u,p,t)
+                Dwi = Dwfun(x,u,p,t)
+                R2 + Dwi * Rw * Dwi'
             end
         end
     else
         Dw = really_unwrap.(Dw)
-        if iszero(Dw)
-            # R2 = R2
-        elseif !parametricR1
-            R2 = R2 + Dw * R1 * Dw'
-        else
-            error("Constant R2 with parametric R1 and nonzero Dw is not yet supported.")
+        if !iszero(Dw)
+            R2 = R2 + Dw * Rw * Dw'
         end
     end
 
