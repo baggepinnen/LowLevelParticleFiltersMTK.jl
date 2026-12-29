@@ -197,15 +197,36 @@ end
 
 _contains_operation(f, exprs) = any(AnySubexpression(e -> SymbolicUtils.iscall(e) && f(SymbolicUtils.operation(e))), exprs)
 
+# The code generated for arrays of dynamic size determines the element type from the value of each element, which is slow for
+# matrices. The code that operates in-place is used if the element type is given by those of the arguments
+struct DynamicArrayFunction{F,G,N} <: Function
+    f_oop::F
+    f_iip::G
+    size::NTuple{N,Int}
+end
+(f::DynamicArrayFunction)(args::Vararg{Any,N}) where N = _is_numeric(args) ? _evaluate(f, args...) : f.f_oop(args...)
+function _evaluate(f::DynamicArrayFunction, args::Vararg{Any,N}) where N # Specialized for the number of arguments
+    y = Array{float(_numeric_eltype(args))}(undef, f.size)
+    f.f_iip(y, args...)
+    y
+end
+_is_numeric_type(T) = T <: Union{Number,AbstractArray{<:Number},WorkArray}
+_is_numeric_type(T::Type{<:Tuple}) = all(_is_numeric_type, fieldtypes(T))
+function _is_numeric_type(T::Type{<:ModelingToolkit.MTKParameters})
+    fieldtype(T, :nonnumeric) === Tuple{} && all(name -> _is_numeric_type(fieldtype(T, name)), (:tunable, :initials, :discrete, :constant))
+end
+@generated _is_numeric(x) = _is_numeric_type(x) # Evaluated during compilation, also for parameter objects with many elements
+
 # Compile a function (args..., u, p, t) that evaluates the array ex of expressions
 function generate_function(iosys, ex, args, u, ps, t; static)
     similarto = static ? SArray : Array
-    ModelingToolkit.is_split(iosys) || return Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto, cse = true)[1]
+    select(fs) = static ? fs[1] : DynamicArrayFunction(fs[1], fs[2], size(ex))
+    ModelingToolkit.is_split(iosys) || return select(Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto, cse = true))
     # The parameter object is of type MTKParameters, which consists of one buffer for each kind of parameter
     buffers = ModelingToolkitBase.reorder_parameters(iosys, with_initial_parameters(iosys, ps))
     p_start = length(args) + 2
-    f, _ = ModelingToolkitBase.build_function_wrapper(iosys, unwrap.(ex), map(a -> unwrap.(a), args)..., u, buffers..., t; p_start, p_end = p_start + length(buffers) - 1, output_type = similarto)
-    ModelingToolkitBase.eval_or_rgf(f)
+    fs = ModelingToolkitBase.build_function_wrapper(iosys, unwrap.(ex), map(a -> unwrap.(a), args)..., u, buffers..., t; p_start, p_end = p_start + length(buffers) - 1, output_type = similarto)
+    select(map(ModelingToolkitBase.eval_or_rgf, fs))
 end
 
 function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_dependent = false)
@@ -369,7 +390,7 @@ function _measurement_model(prob, model, p)
     end
     V, _ = _independent_directions(f.L(u0, p, 0.0))
     # The Jacobian is only used along directions that enter linearly
-    LowLevelParticleFilters.DirectionalMeasurementModel(f, prob.dg.Σ; ny, V, Cjac = (x, u, p, t) -> f.M(u, p, t), weight_params = _default_weights(size(V, 2)))
+    LowLevelParticleFilters.DirectionalMeasurementModel(prob.g, prob.dg.Σ; ny, V, Cjac = (x, u, p, t) -> f.M(u, p, t), weight_params = _default_weights(size(V, 2)))
 end
 
 """
