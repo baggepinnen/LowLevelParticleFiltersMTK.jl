@@ -37,7 +37,7 @@ The number of directions that enter nonlinearly is
 ```@example DIRECTIONAL
 LowLevelParticleFiltersMTK.nonlinear_dimensions(prob)
 ```
-i.e., the relative position and one velocity, while the state and the disturbance input together have dimension 5. The output is linear, for which the value 1 is returned.
+i.e., the relative position and one velocity, while the state and the disturbance input together have dimension 5. The output is linear, for which the value is 0.
 
 We create the filter in two different ways. The first uses the same discretized dynamics as the `UnscentedKalmanFilter`. In the second, the integrator `SeeToDee.StrangSplitting` is applied to the linear and the nonlinear part of the model, which results in discrete-time dynamics with exactly the same number of nonlinear directions as the continuous-time dynamics, and does not require any Jacobian.
 ```@example DIRECTIONAL
@@ -72,7 +72,7 @@ The equations are written on the form
 ```
 The arguments of ``φ`` are the largest subexpressions that are affine in the state and the disturbance inputs and occur in nonlinear functions, products or conditions. No assumption is made about the functions, and the result does not depend on the values of the state. The following applies:
 - Models with algebraic equations, functions of complete arrays that contain state variables, and problems constructed with `split = true`, are not supported and result in an `UnsupportedModelError`.
-- Algebraic equations that are linear in the algebraic variables are by default solved as a part of the dynamics, see the argument `inline_linear_sccs` of [`StateEstimationProblem`](@ref). This is common for mechanical models, where the accelerations are determined by a mass matrix. If the matrix of the linear system depends on parameters only, the solution does not add any nonlinear directions.
+- Algebraic equations that are linear in the algebraic variables are by default solved as a part of the dynamics, see the argument `inline_linear_sccs` of [`StateEstimationProblem`](@ref). This is common for mechanical models, where the accelerations are determined by a mass matrix. If the matrix of the linear system depends on parameters only, the solution is a linear function of the right-hand side, and a linear model remains linear. If the matrix depends on the state or the disturbance inputs, the solution is nonlinear, and for systems that are solved numerically, the directions of the matrix elements and of the right-hand side are included. A matrix that depends on inputs or time is treated in the same way, unless `input_dependent_A = true`, for which the solution is included in the linear part.
 - Products of state variables and functions of inputs or time are treated as nonlinear by default, see the argument `input_dependent_A`.
 - Expressions are not simplified. A linear expression that is written as a nonlinear one, such as `(x + 1)^2 - x^2`, is treated as nonlinear.
 - Differentiation with ForwardDiff with respect to parameters that enter ``A`` is supported with the default discretization. With `SeeToDee.StrangSplitting` and `SeeToDee.ExponentialEuler`, it requires a method of the matrix exponential for dual numbers, see the [documentation of SeeToDee](https://baggepinnen.github.io/SeeToDee.jl/dev/partially_linear/).

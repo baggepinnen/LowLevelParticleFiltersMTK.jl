@@ -200,8 +200,8 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; static, input_dependent = f
         if input_matrix !== nothing && all(_is_zero, input_matrix[2])
             D = generate(input_matrix[1])
         end
-        # A nonlinear part that is zero, since at least one direction is required
-        variable!(s.ζ, [Num(j == 1) for j in eachindex(z)])
+        # A nonlinear part that is zero, since the filters require at least one direction
+        variable!(s.ζ, zeros(Num, length(z)))
         variable!(functions, Num(0))
     end
     B, _ = _affine_form([part[3] for part in parts], _unwrap.(functions.variables), Returns(false), Returns(false))
@@ -309,12 +309,15 @@ end
 """
     (; dynamics, outputs) = nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
 
-The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx + prob.nw`, and the second to `x`. The number of sigma points used by a `DirectionalMUKF` in the prediction is `2dynamics + 1`, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`. The value 1 is returned also for linear functions, since at least one direction is required.
+The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx + prob.nw`, and the second to `x`. The value is 0 for functions that are linear for the parameters `p`. The number of sigma points used by a `DirectionalMUKF` in the prediction is `2max(dynamics, 1) + 1`, since the filter requires at least one direction, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`.
 """
 function nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
     model = partially_linear_model(prob; input_dependent_A)
     u = zeros(SVector{prob.nu})
-    dim(f) = size(_independent_directions(f.L(u, p, 0.0))[1], 2)
+    function dim(f)
+        L = f.L(u, p, 0.0)
+        all(iszero, _value_and_partials(L)) ? 0 : size(_independent_directions(L)[1], 2)
+    end
     (; dynamics = dim(model.dynamics), outputs = dim(model.outputs))
 end
 
