@@ -36,6 +36,12 @@ end
 
 _is_zero(e) = isequal(SymbolicUtils.unwrap_const(unwrap(e)), 0)
 
+# The value of an expression that is a number, or Inf otherwise
+function _number(e)
+    e = SymbolicUtils.unwrap_const(unwrap(e))
+    e isa Real ? Float64(e) : Inf
+end
+
 # Initial(x) is a parameter, although it has the variable x as an argument
 _is_initial(e) = SymbolicUtils.iscall(e) && SymbolicUtils.operation(e) isa ModelingToolkit.Initial
 
@@ -223,8 +229,12 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_depend
         variable!(functions, Num(0))
     end
     B, _ = _affine_form([part[3] for part in parts], unwrap.(functions.variables), Returns(false), Returns(false))
-    L = Num[row[j] for row in s.ζ.expressions, j in eachindex(z)]
-    PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables), D)
+    # The order in which the rows of L are found depends on the order of the terms in symbolic sums, which may differ between equal
+    # models. The rows are sorted by the elements of z that they contain, and by the values of elements that are numbers, since the
+    # result of the filter depends on their order
+    order = sortperm([(_is_zero.(row), _number.(row)) for row in s.ζ.expressions])
+    L = Num[row[j] for row in s.ζ.expressions[order], j in eachindex(z)]
+    PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables[order]), D)
 end
 
 function _substitute_observed(iosys, exprs)
@@ -293,29 +303,32 @@ function _value_and_partials(L::AbstractMatrix{<:ForwardDiff.Dual{<:Any,<:Any,N}
     reduce(vcat, [_value_and_partials(ForwardDiff.value.(L)), (_value_and_partials(ForwardDiff.partials.(L, i)) for i in 1:N)...])
 end
 
+# The component of v that is orthogonal to the vectors in basis. The second iteration reduces the rounding errors
+_orthogonal_component(v, basis) = foldl((v, b) -> v - dot(b, v) * b, [basis; basis]; init = v)
+
 # V with orthonormal columns and T such that L = T*V'. The rows of L are included one by one, in order, by the Gram-Schmidt
-# method, such that V is a continuous function of L as long as the number of directions is constant. The directions of the partial
-# derivatives are included, since the derivative of T would otherwise be incomplete
+# method, such that V is a differentiable function of L as long as the number of directions is constant. If a row is linearly
+# dependent on the previous rows, but its partial derivatives are not, the directions of these are included
 function _independent_directions(L)
-    Ls = _value_and_partials(L)
-    all(M -> all(isfinite, M), Ls) || throw(ArgumentError("The directions that enter nonlinearly are not finite for the provided parameters."))
-    T = eltype(Ls[1])
-    basis = Vector{T}[]
-    for M in Ls, row in eachrow(M)
-        scale = maximum(abs, row)
-        iszero(scale) && continue
-        v = row / scale
-        tolerance = 100eps(T) * norm(v)
-        for _ in 1:2, b in basis # The second iteration reduces the rounding errors
-            v -= dot(b, v) * b
+    all(M -> all(isfinite, M), _value_and_partials(L)) || throw(ArgumentError("The directions that enter nonlinearly are not finite for the provided parameters."))
+    T = float(eltype(L))
+    magnitude(v) = maximum(M -> maximum(abs, M), _value_and_partials(reshape(v, 1, :)))
+    basis, dependent = Vector{T}[], Vector{T}[]
+    function include_direction!(v)
+        scale = maximum(abs, _value_and_partials(reshape(v, 1, :))[1])
+        iszero(scale) || (v /= scale)
+        r = _orthogonal_component(v, basis)
+        value, partials... = _value_and_partials(reshape(r, 1, :))
+        if norm(value) > 100eps(eltype(value)) * norm(_value_and_partials(reshape(v, 1, :))[1])
+            r = _orthogonal_component(r / norm(r), basis)
+            push!(basis, r / norm(r))
+        else
+            tolerance = 100eps(eltype(value)) * magnitude(v) * (1 + sum(magnitude, basis; init = zero(eltype(value))))
+            append!(dependent, (T.(vec(M)) for M in partials if norm(M) > tolerance))
         end
-        norm(v) > tolerance || continue
-        v /= norm(v)
-        for b in basis
-            v -= dot(b, v) * b
-        end
-        push!(basis, v / norm(v))
     end
+    foreach(row -> include_direction!(Vector{T}(row)), eachrow(L))
+    foreach(include_direction!, dependent) # These are constants, and no additional vectors are added
     n = size(L, 2)
     isempty(basis) && push!(basis, T[i == 1 for i in 1:n]) # At least one direction is required
     V = reduce(hcat, basis)
