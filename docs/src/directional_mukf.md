@@ -66,25 +66,27 @@ The discretization determines whether the directions are exact or approximate.
 | `get_filter(prob, DirectionalMUKF; discretization = SeeToDee.StrangSplitting)` | 2 | Exact |
 | `get_filter(prob, DirectionalMUKF; discretization = SeeToDee.ExponentialEuler)` | 1 | Exact |
 
-`Rk4`, like most integrators, evaluates the nonlinear functions several times during the sample interval, and the discrete-time dynamics therefore depend nonlinearly on more directions than the continuous-time dynamics. The default is to use the same number of directions as in continuous time, computed for the center of the sample interval. The neglected part of the nonlinearity is propagated using the Jacobian, as in an `ExtendedKalmanFilter`, and decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics.
+`Rk4`, like most integrators, evaluates the nonlinear functions several times during the sample interval, and the discrete-time dynamics therefore, in general, depend nonlinearly on more directions than the continuous-time dynamics. The default is to use the same number of directions as in continuous time, computed for the center of the sample interval. The neglected part of the nonlinearity is propagated using the Jacobian, as in an `ExtendedKalmanFilter`, and in general decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics.
 
 - Use the default if accurate integration is important, e.g., for weakly damped systems with stiff nonlinear springs or long sample intervals.
 - Use `SeeToDee.StrangSplitting` if it is sufficiently accurate for the chosen sample interval. It requires fewer calculations per step, since no Jacobian is computed. `SeeToDee.ExponentialEuler` requires even fewer calculations, but is often not sufficiently accurate.
 
-The function [`estimate_nonlinear_directions`](https://baggepinnen.github.io/LowLevelParticleFilters.jl/dev/api/) of LowLevelParticleFilters quantifies the approximation. It computes the significance of each direction from the solution of a filter. Use the `UnscentedKalmanFilter` or the `DirectionalMUKF`, for which the directions refer to both the state and the disturbance inputs, with the default discretization.
+The function [`estimate_nonlinear_directions`](https://baggepinnen.github.io/LowLevelParticleFilters.jl/dev/api/) of LowLevelParticleFilters computes the most significant directions of the discrete-time dynamics, and the significance of each, from the solution of a filter. Use the `UnscentedKalmanFilter` or the `DirectionalMUKF`, for which the directions refer to both the state and the disturbance inputs, with the default discretization.
 ```@example DIRECTIONAL
 estimate = estimate_nonlinear_directions(forward_trajectory(filters.ukf, u, y))
 estimate.neglected
 ```
-Element `r` is the part of the nonlinearity that is neglected if the `r` most significant directions are used. If the value for the number of directions given by `nonlinear_dimensions` is small, as in this example, the default is a good approximation. Otherwise, use a shorter sample interval or additional directions.
+Element `r` is the part of the nonlinearity that is neglected if the `r` most significant directions are used. If the value for the number of directions given by `nonlinear_dimensions` is not small, use a shorter sample interval or additional directions. In this example, two directions are sufficient. The value refers to the estimated directions, which may differ from the default ones. To verify the default directions, compare the result to that of a filter with the estimated directions.
 
-The estimated directions can be passed to the filter using the argument `V`. This makes it possible to use more directions than the default, or fewer, if some of the nonlinearities are insignificant for the uncertainty at hand. The number of directions is determined by the argument `tol` or `nxn` of `estimate_nonlinear_directions`.
+The estimated directions are passed to the filter using the argument `V`. This makes it possible to use more directions than the default, or fewer, if some of the nonlinearities are insignificant for the uncertainty at hand. The number of directions is determined by the argument `tol` or `nxn` of `estimate_nonlinear_directions`.
 ```@example DIRECTIONAL
 kf = get_filter(prob, DirectionalMUKF; estimate.V)
 sol = forward_trajectory(kf, u, y)
 (nxn = size(kf.V, 2), rmse = sqrt(mean(sum(abs2, a - b) for (a, b) in zip(sol.xt, x))), loglik = sol.ll)
 ```
-The estimated directions are valid only for the operating points of the solution. A saturation or a branch that is not active in the data is not detected, in contrast to the directions that are determined from the equations.
+The result is close to that of the default directions above.
+
+The estimated directions are valid only for the operating points and the covariance matrices of the solution. A saturation or a branch that is not active for any of the states sampled by `estimate_nonlinear_directions` is not detected, in contrast to the directions that are determined from the equations. If no nonlinearity is detected, `V` has no columns and cannot be used, an `ExtendedKalmanFilter` is then a suitable choice.
 
 ## Symbolic indexing
 
