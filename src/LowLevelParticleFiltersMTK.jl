@@ -55,9 +55,10 @@ struct StateEstimationProblem
     d0
     Ts
     names
+    discretize # (f_cont, x_inds, a_inds, inds) -> f_disc, where inds are the indices in state of the arguments of f_cont
     structure::StructureCache
 end
-StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., StructureCache())
+StateEstimationProblem(args::Vararg{Any,24}) = StateEstimationProblem(args..., StructureCache())
 
 # Static arrays are used for small outputs only, the compilation time of operations on static matrices increases rapidly with the size of the matrices.
 const MAX_STATIC_OUTPUTS = 10
@@ -84,7 +85,7 @@ A structure representing a state-estimation problem.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, default matches MTK's `true`.
 - `static`: If `true` (default), static arrays are used for the state and the covariance matrix, and the output function `prob.g` returns an `SVector` if the covariance matrix of `dg` is a static array or the number of outputs is at most $(MAX_STATIC_OUTPUTS). Otherwise, or if there are no outputs, `prob.g` returns a `Vector`. Use `static = false` for models with a large state dimension, for which the compilation time with static arrays is long.
 - `split`: If `false` (default), the parameter object `prob.p` is a tuple in which the first entries are the values of `prob.ps`, possibly followed by additional entries, such as initial values. If `true`, it is of type `ModelingToolkit.MTKParameters`, which is required for models with struct-valued parameters, for models in which the dynamics or the outputs depend on the initial value of a variable, `Initial(x)`, and for models with array-valued parameters unless `init = true`.
-- `inline_linear_sccs`: If `true` (default), algebraic equations that are linear in the algebraic variables, e.g., accelerations determined by a mass matrix, are solved as a part of the dynamics. The corresponding variables are then not a part of the state. This can fail for models with nonlinear algebraic equations, for which ModelingToolkit may report a cycle in the equations. If `false`, these equations may remain as algebraic equations, which requires a filter that supports them, such as the `DAEUnscentedKalmanFilter`. The option has no effect if `model` is already compiled, or if the keyword argument `reassemble_alg` of `mtkcompile` is provided.
+- `inline_linear_sccs`: If `true` (default), algebraic equations that are linear in the algebraic variables, e.g., accelerations determined by a mass matrix, are solved as a part of the dynamics. The corresponding variables are then not a part of the state. This can fail for models with nonlinear algebraic equations, for which ModelingToolkit may report a cycle in the equations. If `false`, these equations may remain as algebraic equations, which requires a filter that supports them, the `DAEUnscentedKalmanFilter` or the `DirectionalMUKF`. The option has no effect if `model` is already compiled, or if the keyword argument `reassemble_alg` of `mtkcompile` is provided.
 - `xscalemap`: A dictionary mapping state variables to scaling factors. This is used to scale the state variables during integration to improve numerical stability. If a variable is not provided, it is assumed to have a scaling factor of 1.0. If provided, `discretization` is a function with signature `discretization(f_cont, Ts, x_inds, alg_inds, nu, scale_x)` where `scale_x` is a vector of scaling factors for the state variables.
 
 ## Usage:
@@ -192,19 +193,13 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
         d0 = SimpleMvNormal(static ? x0 : Vector(x0), static ? SMatrix{nx,nx}(R_mat) : Matrix(R_mat))
     end
 
-    if xscalemap !== nothing
-        scale_x = map(unknowns(iosys)) do sym
-            abs(get(xscalemap, sym, 1.0))
-        end
-        f_disc = discretization(f_cont, Ts, x_inds, a_inds, nu, scale_x)
-    else
-        f_disc = discretization(f_cont, Ts, x_inds, a_inds, nu)
-
-    end
+    scale_x = xscalemap === nothing ? nothing : map(sym -> abs(get(xscalemap, sym, 1.0)), unknowns(iosys))
+    discretize(f, x_inds, a_inds, inds) = discretization(f, Ts, x_inds, a_inds, nu, (scale_x === nothing ? () : (scale_x[inds],))...)
+    f_disc = discretize(f_cont, x_inds, a_inds, 1:nx)
 
     names = SignalNames(x = string.(x_sym), u = string.(inputs), y = string.(outputs), name = "")
 
-    prob = StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g, ps, p, df, dg, d0, Ts, names)
+    prob = StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g, ps, p, df, dg, d0, Ts, names, discretize)
     check_initial_values(f_cont.fa, prob, "dynamics") # Includes the terms that are zero without disturbances
     check_initial_values(g.f, prob, "outputs")
     prob
@@ -291,7 +286,7 @@ function SciMLBase.remake(prob::StateEstimationProblem; p = prob.p, df = prob.df
             SimpleMvNormal(T.(d00.μ), T.(d00.Σ))
         end
     end
-    StateEstimationProblem(prob.model, prob.iosys, prob.inputs, prob.outputs, prob.disturbance_inputs, prob.state, prob.nx, prob.nu, prob.ny, prob.nw, prob.na, prob.x_inds, prob.a_inds, prob.f, prob.f_cont, prob.g, prob.ps, p, df, dg, d0, prob.Ts, prob.names, prob.structure)
+    StateEstimationProblem(prob.model, prob.iosys, prob.inputs, prob.outputs, prob.disturbance_inputs, prob.state, prob.nx, prob.nu, prob.ny, prob.nw, prob.na, prob.x_inds, prob.a_inds, prob.f, prob.f_cont, prob.g, prob.ps, p, df, dg, d0, prob.Ts, prob.names, prob.discretize, prob.structure)
 end
 
 
@@ -637,10 +632,12 @@ struct EstimatedOutput{KF, P, G}
     kf::KF
     prob::P
     g::G
-    function EstimatedOutput(kf, prob, sym)
+    function EstimatedOutput(kf, prob, sym; from_start = false) # The first call is for the initial time if from_start = true
         output_type = prob.d0.μ isa StaticArray && sym isa Vector{Num} && use_static_output(length(sym)) ? SVector : Array
         g = output_function(prob.iosys, sym, prob.inputs, prob.disturbance_inputs, prob.ps; output_type)
         check_initial_values(g.f, prob, "outputs")
+        eqs = algebraic_equations(kf)
+        eqs === nothing || (g = _reduce_output(g, eqs, prob, vcat(sym), from_start)) # The state of kf does not contain the algebraic variables
         new{typeof(kf), typeof(prob), typeof(g)}(kf, prob, g)
     end
 end
@@ -709,7 +706,7 @@ function Base.getindex(osol::StateEstimationSolution, sym; dist=false, Nsamples:
         xt, Rt = _reconstruct_full_state(prob, sol, f, xt, Rt)
     end
     if !dist
-        i = findfirst(isequal(sym), prob.state)
+        i = findfirst(isequal(sym), _filter_states(prob, algebraic_equations(f)))
         if i !== nothing
             if Nsamples <= 1
                 return getindex.(xt, i)
@@ -723,12 +720,16 @@ function Base.getindex(osol::StateEstimationSolution, sym; dist=false, Nsamples:
         end
     end
 
+    # The initial guess for the algebraic variables is the solution for the previous time
+    from_start = algebraic_equations(f) !== nothing
+    last_ind = maximum(inds; init = 0)
+    from_start && inds != 1:last_ind && return getindex(osol, sym; dist, Nsamples, inds = 1:last_ind)[inds]
     if dist
-        g = EstimatedOutput(f, prob, vcat(sym))# ModelingToolkit.build_explicit_observed_function(prob.iosys, vcat(sym); prob.inputs, prob.disturbance_inputs)
+        g = EstimatedOutput(f, prob, vcat(sym); from_start)# ModelingToolkit.build_explicit_observed_function(prob.iosys, vcat(sym); prob.inputs, prob.disturbance_inputs)
         timevec = range(0, step=f.Ts, length=length(xt))
         return [g(SimpleMvNormal(xt[i], Rt[i]), sol.u[i], f.p, timevec[i]) for i in inds]
     end
-    g = EstimatedOutput(f, prob, sym) # ModelingToolkit.build_explicit_observed_function(prob.iosys, sym; prob.inputs, prob.disturbance_inputs)
+    g = EstimatedOutput(f, prob, sym; from_start) # ModelingToolkit.build_explicit_observed_function(prob.iosys, sym; prob.inputs, prob.disturbance_inputs)
     timevec = range(0, step=f.Ts, length=length(xt))
     if Nsamples <= 1
         [g(xt[i], sol.u[i], f.p, timevec[i]) for i in inds]
@@ -1065,5 +1066,6 @@ end
     
 
 include("partially_linear.jl")
+include("algebraic.jl")
 
 end

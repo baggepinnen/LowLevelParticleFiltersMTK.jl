@@ -100,13 +100,61 @@ sol = StateEstimationSolution(forward_trajectory(filters.directional_split, u, y
 sol[cmodel.F, dist = true][end]
 ```
 
+## Algebraic equations
+Models with nonlinear algebraic equations
+```math
+\begin{aligned}
+\dot x &= f(x, z, u, p, t, w) \\
+0 &= g(x, z, u, p, t, w) \\
+y &= h(x, z, u, p, t)
+\end{aligned}
+```
+that determine the algebraic variables ``z`` are supported. The filter state consists of the differential state variables ``x`` only, and ``z`` is computed from ``x`` by solving the algebraic equations each time the nonlinear part of the model is evaluated. The directions are determined from the equations: ``z`` is a function of the linear combinations of ``x`` and ``w`` that occur in ``g``, and these are added to the directions of the equations and outputs in which ``z`` occurs. An algebraic variable that is only used in an output thus does not affect the prediction.
+
+As an example, the current in a circuit with a resistor and a diode is defined by an implicit equation.
+```@example DIRECTIONAL
+@component function DiodeCircuit(; name)
+    pars = @parameters C=1.0 R=0.5 Is=1e-3 VT=0.1
+    vars = @variables v1(t)=0 v2(t)=0 i(t) [guess = 0.0] u(t)=0 w1(t) w2(t) y(t)
+    eqs = [
+        C*D(v1) ~ u - i - 0.2v1 + w1
+        C*D(v2) ~ i - v2 + w2
+        0 ~ i - Is*(exp((v1 - v2 - R*i)/VT) - 1)
+        y ~ i
+    ]
+    System(eqs, t, vars, pars; name)
+end
+
+@named circuit = DiodeCircuit()
+ccircuit = complete(circuit)
+probd = StateEstimationProblem(circuit, [ccircuit.u], [ccircuit.y]; disturbance_inputs = [ccircuit.w1, ccircuit.w2], Ts, σ0 = 0.1,
+    df = SimpleMvNormal(SA[0.1 0.0; 0.0 0.1]), dg = SimpleMvNormal(SA[1e-4;;]),
+    discretization = (f, Ts, x_inds, alg_inds, nu) -> SeeToDee.Rk4(f, Ts))
+kfd = get_filter(probd, DirectionalMUKF)
+ud = [SA[1 + sin(0.05k)] for k in 1:200]
+_, _, yd = simulate(kfd, ud)
+sold = StateEstimationSolution(forward_trajectory(kfd, ud, yd), probd)
+(; dimensions = LowLevelParticleFiltersMTK.nonlinear_dimensions(probd), state = length(kfd.x), i = sold[ccircuit.i, dist = true][end])
+```
+The state dimension of the filter is 2, and the single direction is the voltage ``v_1 - v_2``. The algebraic variable is available through symbolic indexing.
+
+The following applies:
+- The function `discretization` of the problem is called with the dynamics of ``x``, for which the algebraic equations are already solved, and an empty vector `alg_inds`. Methods for ordinary differential equations, such as `SeeToDee.Rk4`, can therefore be used, in contrast to the `DAEUnscentedKalmanFilter`, which requires a method for differential-algebraic equations. The latter methods can be used as well. `SeeToDee.StrangSplitting` and `SeeToDee.ExponentialEuler` are selected in the same way as for other models.
+- The covariance matrix of `df` has the same interpretation as for models without algebraic equations.
+- The model must have at least one differential state variable, and the outputs must not depend on the disturbance inputs, neither directly nor through the algebraic equations.
+- Equations that do not depend on each other are solved separately. The default solver is a damped Newton method, followed by a search for a change of sign and bisection for scalar equations if the former fails. A different solver is selected by the argument `constraint_solver` of `get_filter`, a function `(f, z0) -> z` that returns a solution of `f(z) = 0`, as for the `DAEUnscentedKalmanFilter`. The function is called for each set of coupled equations, and its result is refined and verified by Newton iterations.
+- An error is thrown if the equations could not be solved. This may occur if no solution exists for a sigma point, e.g., due to a large initial covariance.
+- The initial guess is the most recent solution, and the initial values of the algebraic variables in `prob.d0`, i.e., the default values or guesses of the model, if the solver fails for this guess. If the equations have several solutions, the solution thus depends on the preceding ones, and is in general the one that is continuously connected to the solution for the initial state. A different solution may be selected, without an error, if the uncertainty of the state is large enough for the sigma points to reach states in which the solutions are close to each other. Provide a `constraint_solver` that returns the desired solution in this case. Algebraic variables that are not required by the filter are only computed by symbolic indexing, which starts from the initial values. An `EstimatedOutput` that is created for such a variable also starts from the initial values. `reset!` does not reset the initial guess, create a new filter if this is required.
+- Derivatives are computed by the implicit function theorem, and ForwardDiff can be used in the same way as for other models, except for parameters that are stored in a struct. An error is thrown if the derivatives are not defined, i.e., if the Jacobian of the algebraic equations with respect to ``z`` is singular.
+
 ## Supported models
 The equations are written on the form
 ```math
 \dot x = A x + c(u, p, t) + B_w w + B φ(V^T x + W^T w, u, p, t)
 ```
 The arguments of ``φ`` are the largest subexpressions that are affine in the state and the disturbance inputs and occur in nonlinear functions, products or conditions. No assumption is made about the functions, and the result does not depend on the values of the state. The following applies:
-- Models with algebraic equations, and functions of complete arrays that contain state variables, are not supported and result in an `UnsupportedModelError`.
+- Functions of complete arrays that contain state variables are not supported and result in an `UnsupportedModelError`.
+- Nonlinear algebraic equations are solved numerically, see [Algebraic equations](@ref). The directions of algebraic equations that are linear, but remain as algebraic equations, are treated as nonlinear.
 - Struct-valued parameters require `split = true`. A registered function with such an argument is treated as a nonlinear function of its arguments that depend on the state. The value returned by a function of the state must be a number.
 - Algebraic equations that are linear in the algebraic variables are by default solved as a part of the dynamics, see the argument `inline_linear_sccs` of [`StateEstimationProblem`](@ref). This is common for mechanical models, where the accelerations are determined by a mass matrix. If the matrix of the linear system depends on parameters only, the solution is a linear function of the right-hand side, and a linear model remains linear. If the matrix depends on the state or the disturbance inputs, the solution is nonlinear, and for systems that are solved numerically, the directions of the matrix elements and of the right-hand side are included. A matrix that depends on inputs or time is treated in the same way by default, and in the same way as a matrix that depends on parameters only if `input_dependent_A = true`.
 - Products of state variables and functions of inputs or time are treated as nonlinear by default, see the argument `input_dependent_A`.

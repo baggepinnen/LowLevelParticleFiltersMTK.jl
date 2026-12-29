@@ -490,16 +490,15 @@ evaluate(c::Curve, x) = c.a*x^3
     end
 end
 
+@testset "initial value defined by a parameter" begin
+    @parameters x0=1 g=2 g2=2g
+    @variables x(t)=x0 u(t)=x0 w(t) y(t)
+    @named initial = System([D(x) ~ -x + u + w, y ~ g2*x + u], t, [x, u, w, y], [x0, g, g2])
+    s = complete(initial)
+    check_structure(problem(initial, [s.u], [s.y], [s.w]))
+end
+
 @testset "unsupported models" begin
-    @component function Algebraic(; name)
-        vars = @variables x(t)=1 z(t) u(t)=0 w(t) y(t)
-        System([D(x) ~ -z + u + w, 0 ~ z^3 + z - x, y ~ x], t, vars, []; name, guesses = [z => 0.5])
-    end
-    @named algebraic = Algebraic()
-    als = complete(algebraic)
-    proba = problem(algebraic, [als.u], [als.y], [als.w])
-    @test_throws UnsupportedModelError get_filter(proba, DirectionalMUKF)
-    @test_throws "algebraic equation" partially_linear_model(proba)
     # An unsupported parameter object does not affect the original problem
     fresh = problem(masses, [sys.u], [sys.y], [sys.w])
     @test_throws UnsupportedModelError partially_linear_model(remake(fresh; p = (; k = 1.0)))

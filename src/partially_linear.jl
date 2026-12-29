@@ -239,7 +239,9 @@ end
 
 function _substitute_observed(iosys, exprs)
     subs = Dict{Any,Any}(unwrap(eq.lhs) => eq.rhs for eq in ModelingToolkit.observed(iosys))
+    bound_parameters = ModelingToolkit.bound_parameters(iosys)
     for (k, v) in ModelingToolkit.bindings(iosys)
+        _isin(unwrap(k), bound_parameters) || continue # The bindings of variables are initial values
         v === missing || SymbolicUtils.unwrap_const(unwrap(v)) === missing || (subs[unwrap(k)] = v)
     end
     map(e -> unwrap(Symbolics.fixpoint_sub(e, subs, ModelingToolkit.Initial)), exprs) # The argument of Initial is not substituted
@@ -251,14 +253,15 @@ function check_outputs(prob)
         results = Dict{Any,Any}()
         [replace_linear_solves(yi, results) for yi in _substitute_observed(prob.iosys, prob.outputs)]
     end
-    any(depends_on(Symbolics.SymbolicT[unwrap(wi) for wi in prob.disturbance_inputs]), y) && throw(ArgumentError("The outputs depend on the disturbance inputs, which is not supported by the filters. Introduce a state variable, e.g., a low-pass filter, between the disturbance and the output."))
+    check_noise(prob, y)
     y
 end
+check_noise(prob, exprs) = any(depends_on(Symbolics.SymbolicT[unwrap(wi) for wi in prob.disturbance_inputs]), exprs) && throw(ArgumentError("The outputs depend on the disturbance inputs, which is not supported by the filters. Introduce a state variable, e.g., a low-pass filter, between the disturbance and the output."))
 
 """
     (; dynamics, outputs) = partially_linear_model(prob::StateEstimationProblem; input_dependent_A = false)
 
-Determine the linear and the nonlinear part of the dynamics and of the outputs from the equations of the model. An [`UnsupportedModelError`](@ref LowLevelParticleFiltersMTK.UnsupportedModelError) is thrown if the structure cannot be determined, e.g., if the model contains algebraic equations.
+Determine the linear and the nonlinear part of the dynamics and of the outputs from the equations of the model. An [`UnsupportedModelError`](@ref LowLevelParticleFiltersMTK.UnsupportedModelError) is thrown if the structure cannot be determined, e.g., if the model contains a function of an array that depends on the state.
 
 The dynamics are written on the form
 ```math
@@ -267,6 +270,8 @@ The dynamics are written on the form
 where the matrices depend on parameters only. The result is stored in `prob` and is shared by problems created by [`remake`](@ref). See [`nonlinear_dimensions`](@ref LowLevelParticleFiltersMTK.nonlinear_dimensions) for the resulting number of directions of the state space that enter nonlinearly.
 
 If `input_dependent_A = true`, products of a state variable and a function of inputs or time are included in `A`, which is then a function of `(u, p, t)`. Otherwise, such products are included in `φ`.
+
+For models with algebraic equations, `x` consists of the differential state variables only. The algebraic variables are functions of `x` and `w`, computed numerically as a part of `φ`. The returned value then has the additional field `algebraic`, which represents the algebraic equations.
 """
 function partially_linear_model(prob::StateEstimationProblem; input_dependent_A = false)
     P = ModelingToolkit.is_split(prob.iosys) ? ModelingToolkit.MTKParameters : Union{Tuple,AbstractVector}
@@ -281,12 +286,12 @@ function partially_linear_model(prob::StateEstimationProblem; input_dependent_A 
         end
     end
     result isa UnsupportedModelError && throw(result)
-    result
+    prob.na == 0 ? result : _select_solver(prob, result, nothing)[1] # The initial guess depends on prob.d0
 end
 
 function _partially_linear_model(prob, input_dependent, static)
     (; iosys, na) = prob
-    na == 0 || unsupported("The model contains $na algebraic equation(s).")
+    na == 0 || return _reduced_model(prob, input_dependent, static)
     x, u, w = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs))
     t = unwrap(ModelingToolkit.get_iv(iosys))
     equations = Dict{Any,Any}(unwrap(only(SymbolicUtils.arguments(unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(iosys))
@@ -341,7 +346,7 @@ end
 """
     (; dynamics, outputs) = nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
 
-The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx + prob.nw`, and the second to `x`. The value is 0 for linear functions. Directions that vanish for the parameters `p` are not counted, but a nonlinear term is counted also if its coefficient is zero, such as `a*sin(x)` with `a = 0`. The number of sigma points used by default by a `DirectionalMUKF` in the prediction is `2max(dynamics, 1) + 1`, since the filter requires at least one direction, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`.
+The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx - prob.na + prob.nw`, and the second to `x`, where `x` consists of the differential state variables. The value is 0 for linear functions, unless they depend on the solution of algebraic equations. Directions that vanish for the parameters `p` are not counted, but a nonlinear term is counted also if its coefficient is zero, such as `a*sin(x)` with `a = 0`. The number of sigma points used by default by a `DirectionalMUKF` in the prediction is `2max(dynamics, 1) + 1`, since the filter requires at least one direction, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`, which does not support algebraic equations.
 """
 function nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
     model = partially_linear_model(prob; input_dependent_A)
@@ -373,32 +378,39 @@ function _measurement_model(prob, model, p)
 end
 
 """
-    get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
+    get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, constraint_solver = nothing, p = prob.p, kwargs...)
 
-Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that uses sigma points only along the directions of the state space that enter the dynamics nonlinearly. The directions are determined from the equations of the model, see [`partially_linear_model`](@ref LowLevelParticleFiltersMTK.partially_linear_model). The filter can be used in the same way as the `UnscentedKalmanFilter`, and requires fewer evaluations of the dynamics if the dimension of the nonlinear part of the model is smaller than that of the state and the disturbance inputs, see [`nonlinear_dimensions`](@ref LowLevelParticleFiltersMTK.nonlinear_dimensions). An `UnsupportedModelError` is thrown for models for which the structure cannot be determined, such as models with algebraic equations.
+Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that uses sigma points only along the directions of the state space that enter the dynamics nonlinearly. The directions are determined from the equations of the model, see [`partially_linear_model`](@ref LowLevelParticleFiltersMTK.partially_linear_model). The filter can be used in the same way as the `UnscentedKalmanFilter`, and requires fewer evaluations of the dynamics if the dimension of the nonlinear part of the model is smaller than that of the state and the disturbance inputs, see [`nonlinear_dimensions`](@ref LowLevelParticleFiltersMTK.nonlinear_dimensions). An `UnsupportedModelError` is thrown for models for which the structure cannot be determined, such as models with a function of an array that depends on the state.
 
 # Discretization
 - By default, the discretized dynamics `prob.f` are used, i.e., the same dynamics as for the other filters. The number of directions is that of the continuous-time dynamics, and the directions are computed for the center of the sample interval, which is an approximation intended for accurate discretization methods, such as `SeeToDee.Rk4`. The neglected part of the nonlinearity in general decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics, and is taken into account by linearization, using the Jacobian of the dynamics.
 - `discretization`: An integrator for partially linear dynamics that preserves the number of nonlinear directions, `SeeToDee.StrangSplitting` or `SeeToDee.ExponentialEuler`. This makes the propagation consistent with the discretized dynamics, and no Jacobian is computed. In general, any function `discretization(φ, A, B, V, Ts; c, Bw, W)` that returns dynamics that can be passed to `DirectionalMUKF` without the argument `V`.
 - `input_dependent_A`: Include products of state variables and functions of inputs or time in the linear part. This may reduce the number of sigma points, but the matrix exponential is computed in each time step. Only used together with `discretization`.
-- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones if the default discretization is used, e.g., computed by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
+- `V`: A matrix of size `(nx + nw) × nxn`, where `nx` is the state dimension of the filter, with directions of `[x; w]` that replace the computed ones if the default discretization is used, e.g., computed by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
+
+# Algebraic equations
+If the model has algebraic equations, the state of the filter consists of the differential state variables, `prob.state[prob.x_inds]`, and the algebraic equations are solved numerically each time the nonlinear part of the model is evaluated. The function `discretization` of the problem is called for the dynamics of the differential state variables, without algebraic variables, and may thus be a method for ordinary differential equations. If arguments such as `d0` are provided, they refer to the differential state variables. The algebraic variables are available through [`StateEstimationSolution`](@ref).
+- `constraint_solver`: A function `(f, z0) -> z` that returns a solution of `f(z) = 0`, where `f` returns a static vector, and `z0` is the initial guess. It is called for each set of coupled equations. The function is only called with floating-point numbers, derivatives are computed separately. The default is a damped Newton method, followed by a bracketing method for scalar equations.
+
+The initial guess is the most recent solution, or the mean of the algebraic variables in `prob.d0` if the solution fails for the former. The result of the solver is refined and verified by Newton iterations. An error is thrown if no solution is found.
 
 The matrices of the linear part, and the directions, are computed from the parameters `p` when the filter is created. To change the parameters, create a new filter, e.g., `get_filter(remake(prob; p), DirectionalMUKF; ...)`. The symbolic analysis is performed only once for each problem.
 
 # Other options
 Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`. Otherwise, a `DirectionalMeasurementModel` is used. The default `weight_params` of the unscented transform represent the second and fourth moments of a Gaussian distribution along the axes in which the sigma points are placed if the number of directions is at most three, and are otherwise equal. `kwargs` are passed to the filter constructor.
 """
-function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
+function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, constraint_solver = nothing, p = prob.p, kwargs...)
     input_dependent_A && discretization === nothing && throw(ArgumentError("input_dependent_A requires the argument discretization."))
     V === nothing || discretization === nothing || throw(ArgumentError("The argument V must be omitted if discretization is provided, since the directions are computed by the integrator."))
-    (; nx, nu, nw, Ts) = prob
-    model = partially_linear_model(prob; input_dependent_A)
+    (; nu, nw, Ts) = prob
+    model, eqs = _select_solver(prob, partially_linear_model(prob; input_dependent_A), constraint_solver)
+    nx = length(_filter_states(prob, eqs))
     f = model.dynamics
     u0 = zeros(SVector{nu})
     xcols(M) = _columns(M, Val(1), Val(nx))
     wcols(M) = _columns(M, Val(nx + 1), Val(nw))
     Vc, T = _independent_directions(f.L(u0, p, 0.0))
-    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p), names = SignalNames(prob.names, "DirectionalMUKF"))
+    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, d0 = _filter_d0(prob, eqs), nu, Ts, p = copy_work_arrays(p), names = SignalNames(_filter_names(prob, eqs), "DirectionalMUKF"))
     if discretization === nothing
         if V === nothing
             # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
@@ -406,7 +418,7 @@ function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discr
             M = f.M(u0, p, 0.0)
             V = Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
         end
-        return DirectionalMUKF{false,true}(; dynamics = prob.f, V, weight_params = _default_weights(size(V, 2)), common..., kwargs...)
+        return DirectionalMUKF{false,true}(; dynamics = _filter_dynamics(prob, f, eqs), V, weight_params = _default_weights(size(V, 2)), common..., kwargs...)
     end
     if input_dependent_A
         A = (u, p, t) -> xcols(f.M(u, p, t))
@@ -419,7 +431,7 @@ function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discr
     φ(xn, u, p, t) = f.φ(T * xn, u, p, t) # xn = V'*[x; w]
     Vt = Vc'
     dynamics = discretization(φ, A, B, xcols(Vt)', Ts; f.c, Bw, W = wcols(Vt)')
-    DirectionalMUKF{false,true}(; dynamics, weight_params = _default_weights(size(Vc, 2)), common..., kwargs...)
+    DirectionalMUKF{false,true}(; dynamics = _constrain(dynamics, eqs), weight_params = _default_weights(size(Vc, 2)), common..., kwargs...)
 end
 
 function propagate_distribution(f, kf::DirectionalMUKF, x, args...; kwargs...)
