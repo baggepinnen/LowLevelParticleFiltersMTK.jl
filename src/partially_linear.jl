@@ -223,8 +223,13 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_depend
         variable!(functions, Num(0))
     end
     B, _ = _affine_form([part[3] for part in parts], unwrap.(functions.variables), Returns(false), Returns(false))
-    L = Num[row[j] for row in s.ζ.expressions, j in eachindex(z)]
-    PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables), D)
+    # The order in which the rows of L are found depends on the order of the terms in symbolic sums, which may differ between equal
+    # models. The rows are sorted by the elements of z that they contain, since the result of the filter depends on their order. Rows
+    # with few elements are placed first, since the directions of rows with a single element do not depend on the parameters. The
+    # directions are treated as constants in the derivative with respect to parameters
+    order = sortperm([(count(!_is_zero, row), _is_zero.(row)) for row in s.ζ.expressions])
+    L = Num[row[j] for row in s.ζ.expressions[order], j in eachindex(z)]
+    PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables[order]), D)
 end
 
 function _substitute_observed(iosys, exprs)
