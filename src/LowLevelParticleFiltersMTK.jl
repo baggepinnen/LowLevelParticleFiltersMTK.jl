@@ -63,6 +63,27 @@ StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., S
 const MAX_STATIC_OUTPUTS = 10
 use_static_output(ny) = 0 < ny <= MAX_STATIC_OUTPUTS
 
+_noise_dimension(d) = hasproperty(d, :Σ) ? size(d.Σ, 1) : d isa MultivariateDistribution ? length(d) : nothing
+
+# The dimensions are verified, since the UnscentedKalmanFilter accepts a noise covariance matrix of any size
+function check_noise_dimensions(df, dg, nw, ny)
+    n = _noise_dimension(df)
+    n === nothing || n == nw || throw(ArgumentError("The distribution `df` has dimension $n, but the number of disturbance inputs is $nw. `df` is the distribution of the `disturbance_inputs`, not of the state." *
+        (nw == 0 ? " A model without disturbance inputs has no dynamics noise: add a disturbance input to each equation that is subject to noise, or provide a distribution of dimension 0, `SimpleMvNormal(SMatrix{0,0,Float64}())`." : "")))
+    n = _noise_dimension(dg)
+    n === nothing || n == ny || ny == 0 || throw(ArgumentError("The distribution `dg` has dimension $n, but the number of outputs is $ny."))
+    nothing
+end
+
+function solve_initialization(initprob)
+    try
+        solve(initprob)
+    catch e
+        e isa SciMLBase.NoDefaultAlgorithmError || rethrow()
+        throw(ArgumentError("The initialization problem (`init = true`) requires a solver for systems of equations, and no package that provides one is loaded. Load, e.g., NonlinearSolve with `using NonlinearSolve`."))
+    end
+end
+
 """
     StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], init=false)
 
@@ -155,10 +176,11 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
         list(v) = join(v, ", ")
         throw(ArgumentError("The model was compiled with the inputs ($(list(ModelingToolkit.inputs(iosys)))), which differ from the inputs and disturbance inputs of the problem, ($(list([inputs; disturbance_inputs]))). This is not supported for `split = false`, since the values of the parameters would be read from the wrong elements of the parameter object. Compile the model with the same inputs as those of the problem, or with `split = true`."))
     end
+    check_noise_dimensions(df, dg, nw, ny)
     op = merge(inputmap, op, pmap, Dict(k => 0.0 for k in keys(work_arrays)))
     if init
         initprob = ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined)
-        initsol = solve(initprob)
+        initsol = solve_initialization(initprob)
         # Read parameters from the solution, not the problem: initialization may solve
         # for parameter values, in which case initprob.ps[p] returns the pre-solve guess.
         if ModelingToolkit.is_split(iosys)
@@ -185,6 +207,9 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     end
 
     if dists
+        missing_dists = [sym for sym in x_sym if !haskey(stdmap, Num(sym))]
+        isempty(missing_dists) || throw(ArgumentError("If `x0map` contains distributions, it must contain a distribution for each variable of the state. Missing: $(join(missing_dists, ", "))." *
+            (na > 0 ? " The algebraic variables $(join(x_sym[a_inds], ", ")) are a part of the state." : "")))
         R_mat = diagm([stdmap[Num(sym)]^2 for sym in x_sym])
         d0 = SimpleMvNormal(static ? x0 : Vector(x0), static ? SMatrix{nx,nx}(R_mat) : R_mat)
     else
@@ -282,6 +307,7 @@ The sample interval `Ts` cannot be changed by `remake` since it is part of the d
 - Bound parameters, i.e., parameters defined as expressions of other parameters, are not part of `p`. They are computed by the generated code and are thus recomputed from the entries of `p`.
 """
 function SciMLBase.remake(prob::StateEstimationProblem; p = prob.p, df = prob.df, dg = prob.dg, d0 = nothing)
+    check_noise_dimensions(df, dg, prob.nw, prob.ny)
     if d0 === nothing
         d00 = prob.d0
         T = promote_type(eltype(d00.μ), eltype(d00.Σ), _cov_eltype(df), _cov_eltype(dg), _numeric_eltype(p))
