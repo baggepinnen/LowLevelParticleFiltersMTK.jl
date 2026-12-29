@@ -490,6 +490,14 @@ evaluate(c::Curve, x) = c.a*x^3
     end
 end
 
+@testset "initial value defined by a parameter" begin
+    @parameters x0=1 g=2 g2=2g
+    @variables x(t)=x0 u(t)=x0 w(t) y(t)
+    @named initial = System([D(x) ~ -x + u + w, y ~ g2*x + u], t, [x, u, w, y], [x0, g, g2])
+    s = complete(initial)
+    check_structure(problem(initial, [s.u], [s.y], [s.w]))
+end
+
 @testset "unsupported models" begin
     @component function Algebraic(; name)
         vars = @variables x(t)=1 z(t) u(t)=0 w(t) y(t)
