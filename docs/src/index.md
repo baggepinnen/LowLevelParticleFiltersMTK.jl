@@ -30,6 +30,22 @@ Finally, this package provides symbolic indexing of the solution object, such th
 
 
 
+## Dynamics noise
+The distribution `df` passed to [`StateEstimationProblem`](@ref) is that of the disturbance inputs ``w``, not of noise added to the state. Let ``Σ_w`` denote its covariance matrix. The resulting noise of the state depends on the filter.
+
+| Filter | Interpretation of ``w`` | Covariance added to the state in each time step |
+|--------|-------------------------|-------------------------------------------------|
+| `ExtendedKalmanFilter` | Constant during the sample interval | ``B_d Σ_w B_d^T``, ``B_d`` is the Jacobian of the *discretized* dynamics |
+| `UnscentedKalmanFilter`, `DirectionalMUKF` | Constant during the sample interval | Represented by sigma points or by linearization, approximately ``B_d Σ_w B_d^T`` |
+| `DAEUnscentedKalmanFilter` | Added to the differential state variables once per time step | ``B_c Σ_w B_c^T``, ``B_c`` is the Jacobian of the *continuous-time* differential equations, evaluated once at the initial state and ``u = 0`` for constant algebraic variables |
+| [`KalmanFilter`](@ref)`(model, ...)` | Added to the state variables once per time step | ``B_c R_1 B_c^T``, where the argument `R1` takes the place of ``Σ_w`` |
+
+For a short sample interval, ``B_d ≈ T_s B_c``, and the covariances of the first two rows are thus approximately ``T_s^2`` times those of the last two. To use the same noise in, e.g., an `UnscentedKalmanFilter` and a `DAEUnscentedKalmanFilter`, divide the covariance matrix for the latter by ``T_s^2`` to obtain that of the former.
+
+The following applies to disturbance inputs that enter the equations linearly:
+- If the variances of the noise added to the state variables *in each time step* are given, and a disturbance input with coefficient 1 is added to the derivative of each of these variables, use the variances divided by ``T_s^2`` for the filters of the first two rows. For other coefficients, ``Σ_w`` is obtained from ``R_1 = B_d Σ_w B_d^T``.
+- If the disturbance input is a model of continuous-time white noise with spectral density ``S``, use ``Σ_w = S / T_s`` for the filters of the first two rows, and ``T_s S`` for those of the last two. The noise then has approximately the same effect for all sample intervals, provided that the dynamics of the filter are discretized. A constant ``Σ_w`` corresponds to noise whose effect depends on the sample interval.
+
 ## Workflow
 
 !!! tip

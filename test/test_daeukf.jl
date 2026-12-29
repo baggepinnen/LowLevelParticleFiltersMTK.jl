@@ -94,7 +94,7 @@
     let
         xz0 = daeukf.xz
         x_part, z_part = daeukf.get_x_z(xz0)
-        @test daeukf.build_xz(x_part, z_part) ≈ xz0
+        @test (@inferred daeukf.build_xz(x_part, z_part)) ≈ xz0
         r = daeukf.residual(x_part, z_part, SA[0.0, 0.0], daeukf.p, 0.0)
         @test maximum(abs, r) < 1e-8
     end
@@ -300,6 +300,28 @@ end
 end
 
 ## Test static keyword argument
+@testset "noise covariance and algebraic equations" begin
+    using Distributions: Normal
+    @variables a(t)=0 b(t)=0 z(t) [guess = 0.1] u(t) wa(t) wb(t) y(t)
+    trapezoidal(f, Ts, xi, ai, nu) = SeeToDee.Trapezoidal(f, Ts, xi, ai, nu; inplace = false)
+    solver(f, z) = foldl((z, _) -> z - ForwardDiff.jacobian(f, z) \ f(z), 1:20; init = z)
+    @named m = System([D(a) ~ -a + z + 2wa, D(b) ~ -b + u + wb, 0 ~ z^3 + z - b, y ~ z], t)
+    problem(ds, v; kwargs...) = StateEstimationProblem(m, [u], [y]; disturbance_inputs = ds, df = SimpleMvNormal(SMatrix{2,2}(Diagonal(v))),
+        dg = SimpleMvNormal(SA[1.0;;]), discretization = trapezoidal, Ts = 0.1, kwargs...)
+    # The covariance does not depend on the order of the disturbance inputs. The variances differ by more than the regularization
+    for (ds, v) in (([wa, wb], [1e4, 1e-6]), ([wb, wa], [1e-6, 1e4]))
+        prob = problem(ds, v)
+        kf = get_filter(prob, DAEUnscentedKalmanFilter; constraint_solver = solver)
+        @test kf.R1 == Diagonal([isequal(s, a) ? 4e4 : 1e-6 for s in prob.state[prob.x_inds]])
+    end
+    prob = problem([wa, wb], [1.0, 1.0])
+    for F in (UnscentedKalmanFilter, ExtendedKalmanFilter)
+        @test_logs (:warn, r"DAEUnscentedKalmanFilter") match_mode = :any get_filter(prob, F)
+    end
+    @test_throws r"register_symbolic.*DAEUnscentedKalmanFilter" get_filter(prob, DirectionalMUKF)
+    @test_throws r"distribution for each variable of the state.*Missing" problem([wa, wb], [1.0, 1.0]; x0map = [a => Normal(0, 1), b => Normal(0, 1)])
+end
+
 @testset "static keyword argument" begin
     # Test default behavior (static=true)
     prob_static = StateEstimationProblem(cmodel, inputs, outputs; disturbance_inputs, df, dg, discretization, Ts, static=true)

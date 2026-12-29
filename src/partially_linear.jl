@@ -15,10 +15,12 @@ The structure required by a filter could not be determined for a model. The `Uns
 """
 struct UnsupportedModelError <: Exception
     reason::String
+    alternative::String
 end
-Base.showerror(io::IO, e::UnsupportedModelError) = print(io, "UnsupportedModelError: ", e.reason, " Consider using an UnscentedKalmanFilter, which does not require any particular structure of the model.")
+UnsupportedModelError(reason) = UnsupportedModelError(reason, "Consider using an UnscentedKalmanFilter, which does not require any particular structure of the model.")
+Base.showerror(io::IO, e::UnsupportedModelError) = print(io, "UnsupportedModelError: ", e.reason, " ", e.alternative)
 
-unsupported(reason) = throw(UnsupportedModelError(reason))
+unsupported(args...) = throw(UnsupportedModelError(args...))
 
 # The function h(z, u, p, t) = M z + c(u, p, t) + B φ(L z, u, p, t), where z = [x; w] for the dynamics, with M = [A Bw], and z = x for
 # the outputs. The rows of L span the directions that enter nonlinearly. All fields but D are functions, φ(ζ, u, p, t) with ζ = L z, and
@@ -286,7 +288,7 @@ end
 
 function _partially_linear_model(prob, input_dependent, static)
     (; iosys, na) = prob
-    na == 0 || unsupported("The model contains $na algebraic equation(s).")
+    na == 0 || unsupported("The model contains $na algebraic equation(s).", "Solve the algebraic equations inside the model, e.g., by a function registered using `@register_symbolic`, or use a DAEUnscentedKalmanFilter.")
     x, u, w = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs))
     t = unwrap(ModelingToolkit.get_iv(iosys))
     equations = Dict{Any,Any}(unwrap(only(SymbolicUtils.arguments(unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(iosys))

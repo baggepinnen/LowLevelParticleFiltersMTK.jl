@@ -7,6 +7,7 @@ using Test
 using Plots
 using StaticArrays
 using LinearAlgebra
+using ForwardDiff
 
 # @testset "LowLevelParticleFiltersMTK.jl" begin
 t = ModelingToolkit.t_nounits
@@ -257,6 +258,65 @@ end
     @named model = System([D(x) ~ -a*x + u + w, y ~ x], t, [x, u, w, y], [a])
     compiled = mtkcompile(model; inputs = [u, w], outputs = [y], split = false)
     @test_throws "compiled with the inputs (u(t), w(t))" StateEstimationProblem(compiled, [u], [y]; disturbance_inputs = Num[], df, dg, discretization, Ts)
+end
+
+@testset "dimension of the noise distributions" begin
+    noise(n) = SimpleMvNormal(SMatrix{n,n}(1.0I(n)))
+    make(ds = disturbance_inputs; df = df, dg = dg) = StateEstimationProblem(cmodel, inputs, outputs; disturbance_inputs = ds, df, dg, discretization, Ts)
+    @test_throws "`df` has dimension 2, but the number of disturbance inputs is 1" make(; df = noise(2))
+    @test_throws "`dg` has dimension 2, but the number of outputs is 1" make(; dg = noise(2))
+    @test_throws "`df` has dimension 2" remake(prob; df = noise(2))
+    @test_throws "`dg` has dimension 2" remake(prob; dg = noise(2))
+    @test_throws "has size (1, 2)" remake(prob; df = SimpleMvNormal(SA[0.0], SA[1.0 1.0]))
+    @test remake(prob; df = SimpleMvNormal(SA[0.0], 1.0I)) isa StateEstimationProblem
+end
+
+@testset "noise covariance of the ExtendedKalmanFilter" begin
+    @variables x1(t)=0.5 x2(t)=0 x3(t)=0 u(t) w(t) y(t)
+    @parameters a=2.0
+    xs = [x1, x2, x3]
+    function noise_problem(eqs, y1 = x1)
+        @named m = System([eqs; y ~ y1], t, [xs; u; w; y], [a])
+        StateEstimationProblem(m, [u], [y]; disturbance_inputs = [w], df, dg, discretization, Ts = 0.5, σ0 = 0.1)
+    end
+    # The disturbance does not affect x3, which enters nonlinearly
+    constant = noise_problem([D(x1) ~ x2 + sin(x3)*u, D(x2) ~ -a*x1 + w, D(x3) ~ -x3^3])
+    @test get_filter(constant, ExtendedKalmanFilter).R1 isa SMatrix{3,3}
+    # Dependence on the state, the input and time, direct or during the sample interval
+    for eqs in ([D(x1) ~ x2, D(x2) ~ -sin(x1) + w, D(x3) ~ -x3 + u],
+                [D(x1) ~ -u*x1 + w, D(x2) ~ -x2, D(x3) ~ -x3],
+                [D(x1) ~ -x1 + t*w, D(x2) ~ -x2, D(x3) ~ -x3 + u],
+                [D(x1) ~ -x1 + x3*w, D(x2) ~ -x2, D(x3) ~ -x3 + u])
+        varying = noise_problem(eqs)
+        kf = get_filter(varying, ExtendedKalmanFilter)
+        args = varying.d0.μ .+ 0.3, SA[2.0], varying.p, 1.0
+        Bw = ForwardDiff.jacobian(w -> varying.f(args..., w), SA[0.0])
+        @test kf.R1(args...) ≈ Bw*R1*Bw'
+        @test (@inferred kf.R1(args...)) isa SMatrix{3,3}
+        @test get_filter(varying, ExtendedKalmanFilter; constant_R1 = true).R1 isa SMatrix
+        @test get_filter(constant, ExtendedKalmanFilter; constant_R1 = false).R1 isa Function
+    end
+end
+
+@testset "linear measurement model of the UnscentedKalmanFilter" begin
+    @variables x1(t)=0.5 x2(t)=0 u(t) w(t) y(t)
+    @parameters a=2.0
+    output_problem(y1; kwargs...) = (@named m = System([D(x1) ~ x2, D(x2) ~ -sin(x1) + u + w, y ~ y1], t, [x1, x2, u, w, y], [a]);
+        StateEstimationProblem(m, [u], [y]; disturbance_inputs = [w], df, dg, discretization, Ts, σ0 = 0.5, kwargs...))
+    us = [SA[sin(k)] for k in 1:20]; ys = [SA[cos(0.1k)] for k in 1:20]
+    for y1 in (x1 + 2x2, a*x1 - a^2*u), kwargs in ((;), (; static = false), (; split = true))
+        linear = output_problem(y1; kwargs...)
+        kf = get_filter(linear, UnscentedKalmanFilter)
+        kfs = get_filter(linear, UnscentedKalmanFilter; innovation = -) # Sigma points
+        @test kf.measurement_model isa LinearMeasurementModel
+        @test kfs.measurement_model isa UKFMeasurementModel
+        args = [0.1, 0.2], SA[0.3], linear.p, 0.0
+        @test kf.measurement_model(args...) ≈ linear.g(args...)
+        @test forward_trajectory(kf, us, ys).ll ≈ forward_trajectory(kfs, us, ys).ll
+    end
+    for y1 in (sin(x1), u*x1, x1 + 1, x1 + u^2, x1 + t)
+        @test get_filter(output_problem(y1), UnscentedKalmanFilter).measurement_model isa UKFMeasurementModel
+    end
 end
 
 @testset "linear" begin

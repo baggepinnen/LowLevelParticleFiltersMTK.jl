@@ -63,6 +63,29 @@ StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., S
 const MAX_STATIC_OUTPUTS = 10
 use_static_output(ny) = 0 < ny <= MAX_STATIC_OUTPUTS
 
+# The dimensions are verified, since the UnscentedKalmanFilter accepts a noise covariance matrix of any size
+function check_noise_dimension(name, d, n, of, hint = "")
+    d isa Union{Distribution, SimpleMvNormal} || return
+    length(d) == n || throw(ArgumentError("The distribution `$name` has dimension $(length(d)), but the number of $of is $n.$hint"))
+    if hasproperty(d, :Σ) && d.Σ isa AbstractMatrix && size(d.Σ) != (n, n)
+        throw(ArgumentError("The covariance matrix of the distribution `$name` has size $(size(d.Σ)), but the number of $of is $n."))
+    end
+end
+function check_noise_dimensions(df, dg, nw, ny)
+    check_noise_dimension(:df, df, nw, "disturbance inputs", " `df` is the distribution of the `disturbance_inputs`, not of the state." *
+        (nw == 0 ? " A model without disturbance inputs has no dynamics noise: add a disturbance input to each equation that is subject to noise, or provide a distribution of dimension 0, `SimpleMvNormal(SMatrix{0,0,Float64}())`." : ""))
+    ny == 0 || check_noise_dimension(:dg, dg, ny, "outputs") # Without outputs, dg is not used
+end
+
+function solve_initialization(initprob)
+    try
+        solve(initprob)
+    catch e
+        e isa SciMLBase.NoDefaultAlgorithmError || rethrow()
+        throw(ArgumentError("The initialization problem (`init = true`) requires a solver for systems of equations, and no package that provides one is loaded. Load, e.g., NonlinearSolve with `using NonlinearSolve`."))
+    end
+end
+
 """
     StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], init=false)
 
@@ -75,7 +98,7 @@ A structure representing a state-estimation problem.
 - `disturbance_inputs`: The disturbance inputs to the dynamical system, a vector of symbolic variables that must be of type `@variables`. These disturbance inputs indicate where dynamics noise ``w`` enters the system. The probability distribution ``d_f`` is defined over these variables.
 - `discretization`: A function `discretization(f_cont, Ts, x_inds, alg_inds, nu) = f_disc` that takes a continuous-time dynamics function `f_cont(x,u,p,t)` and returns a discrete-time dynamics function `f_disc(x,u,p,t)`. `x_inds` is the indices of differential state variables, `alg_inds` is the indices of algebraic variables, and `nu` is the number of inputs.
 - `Ts`: The discretization time step.
-- `df`: The probability distribution of the dynamics noise ``w``. When using Kalman-type estimators, this must be a `MvNormal` or `SimpleMvNormal` distribution.
+- `df`: The probability distribution of the dynamics noise ``w``, of the same dimension as `disturbance_inputs`. When using Kalman-type estimators, this must be a `MvNormal` or `SimpleMvNormal` distribution. See [Dynamics noise](@ref) for the resulting noise of the state, which depends on the type of filter.
 - `dg`: The probability distribution of the measurement noise ``e``. When using Kalman-type estimators, this must be a `MvNormal` or `SimpleMvNormal` distribution.
 - `x0map`: A dictionary mapping symbolic variables to their initial values. If a variable is not provided, it is assumed to be initialized to zero. The value can be a scalar number, in which case the covariance of the initial state is set to `σ0^2*I(nx)`, and the value can be a `Distributions.Normal`, in which case the provided distributions are used as the distribution of the initial state. When passing distributions, all state variables must be provided values.
 - `σ0`: The standard deviation of the initial state. This is used when `x0map` is not provided or when the values in `x0map` are scalars.
@@ -155,10 +178,11 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
         list(v) = join(v, ", ")
         throw(ArgumentError("The model was compiled with the inputs ($(list(ModelingToolkit.inputs(iosys)))), which differ from the inputs and disturbance inputs of the problem, ($(list([inputs; disturbance_inputs]))). This is not supported for `split = false`, since the values of the parameters would be read from the wrong elements of the parameter object. Compile the model with the same inputs as those of the problem, or with `split = true`."))
     end
+    check_noise_dimensions(df, dg, nw, ny)
     op = merge(inputmap, op, pmap, Dict(k => 0.0 for k in keys(work_arrays)))
     if init
         initprob = ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined)
-        initsol = solve(initprob)
+        initsol = solve_initialization(initprob)
         # Read parameters from the solution, not the problem: initialization may solve
         # for parameter values, in which case initprob.ps[p] returns the pre-solve guess.
         if ModelingToolkit.is_split(iosys)
@@ -185,6 +209,9 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     end
 
     if dists
+        missing_dists = [sym for sym in x_sym if !haskey(stdmap, Num(sym))]
+        isempty(missing_dists) || throw(ArgumentError("If `x0map` contains distributions, it must contain a distribution for each variable of the state. Missing: $(join(missing_dists, ", "))." *
+            (na > 0 ? " The algebraic variables $(join(x_sym[a_inds], ", ")) are a part of the state." : "")))
         R_mat = diagm([stdmap[Num(sym)]^2 for sym in x_sym])
         d0 = SimpleMvNormal(static ? x0 : Vector(x0), static ? SMatrix{nx,nx}(R_mat) : R_mat)
     else
@@ -282,6 +309,7 @@ The sample interval `Ts` cannot be changed by `remake` since it is part of the d
 - Bound parameters, i.e., parameters defined as expressions of other parameters, are not part of `p`. They are computed by the generated code and are thus recomputed from the entries of `p`.
 """
 function SciMLBase.remake(prob::StateEstimationProblem; p = prob.p, df = prob.df, dg = prob.dg, d0 = nothing)
+    check_noise_dimensions(df, dg, prob.nw, prob.ny)
     if d0 === nothing
         d00 = prob.d0
         T = promote_type(eltype(d00.μ), eltype(d00.Σ), _cov_eltype(df), _cov_eltype(dg), _numeric_eltype(p))
@@ -448,36 +476,116 @@ function _set_parameters(s::ParameterSetter{nothing, <:AbstractVector}, θ)
 end
 
 
+# Covariance of the contribution of the disturbance inputs to the state at the end of a sample interval. The types of the fields are
+# concrete, which is required for evaluation without memory allocations
+struct DisturbanceCovariance{F,RT,WT} <: Function
+    f::F
+    Rw::RT
+    w0::WT
+end
+function (R1::DisturbanceCovariance)(x, u, p, t)
+    Bw = ForwardDiff.jacobian(w -> R1.f(promote_type(eltype(w), eltype(x)).(x), u, p, t, w), R1.w0)
+    Bw * R1.Rw * Bw'
+end
+
+# Whether the disturbance inputs contribute to the state at the end of a sample interval with a gain that depends on parameters only. This
+# is the case if the disturbance inputs, and all state variables that they affect directly or through other state variables, enter the
+# differential equations linearly with coefficients that depend on parameters only
+function has_constant_noise_gain(prob)
+    @lock prob.structure.lock get!(prob.structure.models, :constant_noise_gain) do
+        prob.na == 0 || return false
+        x, u, w = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs))
+        equations = Dict{Any,Any}(unwrap(only(SymbolicUtils.arguments(unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(prob.iosys))
+        all(xi -> haskey(equations, xi), x) || return false
+        affected, unaffected = w, x
+        while true
+            is_affected = depends_on(affected)
+            new = filter(xi -> is_affected(equations[xi]), unaffected)
+            isempty(new) && break
+            affected, unaffected = [affected; new], filter(xi -> !is_affected(equations[xi]), unaffected)
+        end
+        rhs = [equations[xi] for xi in affected[length(w)+1:end]]
+        signals = [x; u; unwrap(ModelingToolkit.get_iv(prob.iosys))]
+        isempty(rhs) || _affine_form(rhs, affected, depends_on(affected), depends_on(signals)) !== nothing
+    end
+end
+
+function warn_algebraic_equations(prob, name)
+    prob.na == 0 && return
+    @warn "The model contains $(prob.na) algebraic equation(s), and the $name treats the algebraic variables $(join(prob.state[prob.a_inds], ", ")) as independent state variables. In general, the estimates do not satisfy the algebraic equations and may be incorrect. Use a DAEUnscentedKalmanFilter, or solve the algebraic equations inside the model, e.g., by a function registered using `@register_symbolic`." maxlog = 1 _id = Symbol(name, :_algebraic_equations)
+end
+
 """
-    get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1=true, kwargs)
+    get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1 = nothing, kwargs)
     get_filter(prob::StateEstimationProblem, ::Type{UnscentedKalmanFilter}; p = prob.p, kwargs)
 
 Instantiate a filter from a state-estimation problem. `kwargs` are sent to the filter constructor.
 
-The parameter object `p` is stored in the filter and defaults to `prob.p`. For the `ExtendedKalmanFilter` with `constant_R1=true`, `p` is also used to compute the constant `R1`. The keyword `p` does not affect the initial-state distribution `prob.d0`, from which the filter takes the numeric type of its internal state. If `p` contains, e.g., `ForwardDiff.Dual` numbers, use `get_filter(remake(prob; p), ...)` instead, see [`remake`](@ref).
+The parameter object `p` is stored in the filter and defaults to `prob.p`. If `R1` of the `ExtendedKalmanFilter` is constant, `p` is also used to compute it. The keyword `p` does not affect the initial-state distribution `prob.d0`, from which the filter takes the numeric type of its internal state. If `p` contains, e.g., `ForwardDiff.Dual` numbers, use `get_filter(remake(prob; p), ...)` instead, see [`remake`](@ref).
 
-If `constant_R1=true`, the dynamics noise covariance matrix `R1` is assumed to be constant and is computed as ``R_1 = B_w Σ_w B_w^T`` with ``B_w = ∂f/∂w`` evaluated at the mean of `prob.d0` and `u = 0`, where ``Σ_w`` is the covariance of `prob.df`. Otherwise, `R1` is computed at each time step through repeated linearization w.r.t. the disturbance inputs `w`.
+The dynamics noise covariance matrix of the `ExtendedKalmanFilter` is ``R_1 = B_w Σ_w B_w^T``, where ``B_w = ∂f/∂w`` is the Jacobian of the discretized dynamics with respect to the disturbance inputs `w`, and ``Σ_w`` is the covariance of `prob.df`. The argument `constant_R1` determines when `R1` is computed:
+- `nothing` (default): Once if the equations of the model imply that ``B_w`` depends on parameters only, otherwise in each time step. The discretization is assumed to be the same for all states and inputs.
+- `true`: Once, at the mean of `prob.d0` and `u = 0`. This reduces the time per step, but is an approximation if ``B_w`` depends on the state, the input or time. ``B_w`` includes the propagation of the disturbance through the dynamics during the sample interval, and is therefore not constant for most nonlinear models, even if the disturbance is added to a derivative.
+- `false`: In each time step.
+The field `R1` of the filter is a matrix if it is computed once, otherwise a function `R1(x, u, p, t)`. Functions that require a matrix, such as `autotune_covariances`, require `constant_R1 = true`.
 
-The `UnscentedKalmanFilter` propagates the disturbance inputs through the dynamics using augmented sigma points, its `R1` is the covariance of `prob.df`, of size `nw × nw`.
+The `UnscentedKalmanFilter` propagates the disturbance inputs through the dynamics using augmented sigma points, its `R1` is the covariance of `prob.df`, of size `nw × nw`. Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`, unless options of the unscented measurement update (`innovation`, `mean`, `cov`, `cross_cov`, `ne` or `static`) are provided to `get_filter`. Such options can be passed to `correct!` only if they are also provided here.
+
+Use the `DAEUnscentedKalmanFilter` for models with algebraic equations. See [Dynamics noise](@ref) for the relation between `prob.df` and the noise of the state for each filter.
 """
-function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1=true, kwargs...)
+function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1 = nothing, kwargs...)
     check_outputs(prob)
-    R1mat = prob.df.Σ
-    w0 = SVector(zeros(prob.nw)...) # type instability here
-    R1 = function (x,u,p,t)
-        Bw = ForwardDiff.jacobian(w->prob.f(promote_type(eltype(w), eltype(x)).(x), u, p, t, w), w0)
-        Bw * R1mat * Bw'
-    end
-    if constant_R1
-        R1c = R1(mean(prob.d0), zeros(prob.nu), p, 0.0)
-        R1 = R1c
+    warn_algebraic_equations(prob, "ExtendedKalmanFilter")
+    R1 = DisturbanceCovariance(prob.f, prob.df.Σ, zeros(SVector{prob.nw}))
+    if constant_R1 === nothing ? has_constant_noise_gain(prob) : constant_R1
+        R1 = R1(mean(prob.d0), zeros(prob.nu), p, 0.0)
     end
     ExtendedKalmanFilter(prob.f, prob.g, R1, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "EKF"), kwargs...)
 end
 
+# C and D if the outputs are equal to C*x + D*u, where C and D depend on parameters only, otherwise nothing. Matrices that contain
+# parameters are functions of (x, u, p, t)
+function linear_output_matrices(prob)
+    y = check_outputs(prob)
+    static = mean(prob.d0) isa StaticVector
+    @lock prob.structure.lock get!(prob.structure.models, (:linear_output_matrices, static)) do
+        prob.ny > 0 || return nothing
+        # Initial values are a part of the parameter object only if split = true
+        is_split = ModelingToolkit.is_split(prob.iosys)
+        !is_split && _contains_operation(op -> op isa ModelingToolkit.Initial, y) && return nothing
+        x, u = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs))
+        t = unwrap(ModelingToolkit.get_iv(prob.iosys))
+        signals = depends_on([u; t])
+        output_part = _affine_form(y, x, depends_on(x), signals)
+        output_part === nothing && return nothing
+        C, c = output_part
+        D = 0
+        if !isempty(u)
+            input_part = _affine_form(c, u, depends_on(u), signals)
+            input_part === nothing && return nothing
+            D, c = input_part
+        end
+        all(_is_zero, c) || return nothing
+        map((C, D)) do M
+            M isa Number && return M
+            values = SymbolicUtils.unwrap_const.(unwrap.(M))
+            if all(v -> v isa Real, values)
+                return static ? SMatrix{size(M)...}(float.(values)) : float.(values)
+            end
+            f = generate_function(prob.iosys, M, (), u, prob.ps, t; static)
+            (x, u, p, t) -> f(u, p, t)
+        end
+    end
+end
+
 function get_filter(prob::StateEstimationProblem, ::Type{UnscentedKalmanFilter}; p = prob.p, kwargs...)
     check_outputs(prob)
-    UnscentedKalmanFilter{false,false,true,false}(prob.f, prob.g, prob.df.Σ, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "UKF"), kwargs...)
+    warn_algebraic_equations(prob, "UnscentedKalmanFilter")
+    # The options of the unscented measurement update have no effect with a LinearMeasurementModel
+    sigma_points = any(in((:innovation, :mean, :cov, :cross_cov, :ne, :static)), keys(kwargs))
+    matrices = sigma_points ? nothing : linear_output_matrices(prob)
+    noise = matrices === nothing ? (prob.g, prob.df.Σ, prob.dg.Σ) : (LinearMeasurementModel(map(M -> M isa Array ? copy(M) : M, matrices)..., prob.dg.Σ; prob.ny), prob.df.Σ)
+    UnscentedKalmanFilter{false,false,true,false}(prob.f, noise..., prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "UKF"), kwargs...)
 end
 
 """
@@ -498,21 +606,18 @@ the resulting `prob.f` is forwarded directly as the DAE UKF's `dynamics`.
 The parameter object `p` defaults to `prob.p`. It is stored in the filter and used to compute
 `Bw` below. See [`remake`](@ref) for replacement of the parameters of the problem.
 
-The number of disturbance inputs `nw` may differ from the differential-state count `nx_diff`:
+The covariance of the noise that is added to the differential state variables in each time step is
+`R1 = Bw · prob.df.Σ · Bwᵀ`, where `Bw` is the Jacobian of the right-hand sides of the differential
+equations in *continuous time*, `prob.f_cont`, with respect to the disturbance inputs, evaluated at the
+mean of `prob.d0`, `u = 0` and constant algebraic variables. `prob.df.Σ` is thus the variance per time
+step of the noise of a state variable whose derivative contains the disturbance input with coefficient 1.
+This differs from the other filters, see [Dynamics noise](@ref).
 
-- When `nw == nx_diff`, `prob.df.Σ` is used directly as the process-noise covariance on the
-  differential state (treated as variance-per-step). This is the natural convention when each
-  disturbance input maps 1-to-1 onto one differential state.
-- When `nw != nx_diff`, the wrapper linearizes the *continuous-time* RHS `prob.f_cont` w.r.t. the
-  disturbance inputs to obtain `Bw = ∂(f_cont)/∂w` (size `nx_diff × nw`), and uses
-  `R1_diff = Bw · prob.df.Σ · Bwᵀ` as the effective process-noise covariance on the differential
-  state. `Bw` is a "select" matrix in the typical case where each `w_i` enters one force
-  equation directly: a row of zeros for kinematic-relation states like `D(x) = vx`, and a 1 on
-  whichever input drives a given force equation. So `prob.df.Σ` keeps its variance-per-step
-  interpretation — it just gets routed onto the diff states whose RHS actually contains a
-  disturbance input. This is necessary for index-3 mechanical systems with `dim Q ≥ 2`, where
-  only the lowest-order (force) equations admit Pantelides-safe noise placement (typically
-  `nw = dim Q + 1 < nx_diff`).
+The number of disturbance inputs `nw` may differ from the number of differential state variables. For
+index-3 mechanical systems with `dim Q ≥ 2`, only the lowest-order (force) equations admit
+Pantelides-safe noise placement, and the rows of `Bw` that correspond to kinematic relations such as
+`D(x) = vx` are zero. If `R1` is singular, a small multiple of the identity matrix is added. A disturbance
+input that occurs in algebraic equations only does not contribute to `R1`.
 
 Initial state should be on the constraint manifold; pass `init=true` to `StateEstimationProblem`
 or provide a consistent `x0map`.
@@ -525,51 +630,28 @@ function get_filter(prob::StateEstimationProblem, ::Type{DAEUnscentedKalmanFilte
 
     xi_sv = SVector{nx_diff}(prob.x_inds)
     ai_sv = SVector{prob.na}(prob.a_inds)
-    nx_total = prob.nx
-
-    build_lookup = ntuple(nx_total) do i
-        j = findfirst(==(i), prob.x_inds)
-        j !== nothing ? (true, j) : (false, findfirst(==(i), prob.a_inds))
-    end
+    perm = SVector{prob.nx}(invperm([prob.x_inds; prob.a_inds])) # Position in [x; z] of each element of the state
 
     get_x_z = let xi = xi_sv, ai = ai_sv
         xz -> (xz[xi], xz[ai])
     end
-    build_xz = let lookup = build_lookup, n = nx_total
-        (x, z) -> SVector{n}(ntuple(i -> (@inbounds (lookup[i][1] ? x[lookup[i][2]] : z[lookup[i][2]])), n))
+    build_xz = let perm = perm
+        (x, z) -> vcat(x, z)[perm]
     end
     residual = let f_cont = prob.f_cont, ai = ai_sv, bxz = build_xz
         (x, z, u, p, t) -> f_cont(bxz(x, z), u, p, t)[ai]
     end
 
     xz0 = mean(prob.d0)
-    # When nw == nx_diff, use df.Σ directly as the state-noise covariance per step.
-    # When they differ, project disturbance-input noise onto the differential state
-    # via the discretized dynamics Jacobian Bw = ∂(prob.f)/∂w evaluated at the IC.
-    R1_diff = if prob.nw == nx_diff
-        prob.df.Σ
-    else
-        w0 = SVector(zeros(prob.nw)...)
-        # Use the CONTINUOUS-time noise gain Bw = ∂(f_cont)/∂w, not the discrete
-        # one ∂(f_disc)/∂w ≈ Ts·∂(f_cont)/∂w. With the discrete Jacobian,
-        # Bw·R1·Bw' picks up a Ts² factor that collapses the effective state
-        # noise. The continuous gain treats prob.df.Σ as the per-step variance
-        # of the disturbance input — matching the nw==nx_diff convention where
-        # df.Σ is used directly as the state-noise covariance per step. The
-        # continuous form also makes Bw a simple "select" matrix (entry 1
-        # where w_i appears in D(state_j) — entry 0 elsewhere), so the
-        # projection puts R1's variance directly on the relevant diff states.
-        Bw = ForwardDiff.jacobian(w -> prob.f_cont(promote_type(eltype(w), eltype(xz0)).(xz0), zeros(prob.nu), p, 0.0, w)[xi_sv], w0)
-        M = Bw * prob.df.Σ * Bw'
-        # Symmetrize (StaticArrays cholesky enforces exact Hermitian, and the
-        # triple product picks up floating-point asymmetry on the order of
-        # eps()·norm(M)). When nw < nx_diff the projection is rank-deficient
-        # (rank ≤ nw); add a small diagonal regularizer to keep it strictly PD
-        # so the filter's cholesky succeeds. ε is scaled to the trace so it's
-        # imperceptible relative to the physical noise.
-        Msym = (M + M') / 2
-        ε = sqrt(eps(eltype(Msym))) * tr(Msym) / nx_diff
-        Msym + ε * I
+    # The continuous-time gain is used, since prob.df.Σ is the variance per time step of the noise added to the state. The gain of the
+    # discretized dynamics is approximately proportional to Ts
+    w0 = zeros(SVector{prob.nw})
+    Bw = ForwardDiff.jacobian(w -> prob.f_cont(promote_type(eltype(w), eltype(xz0)).(xz0), zeros(prob.nu), p, 0.0, w)[xi_sv], w0)
+    M = Bw * prob.df.Σ * Bw'
+    R1_diff = (M + M') / 2 # The factorization of static arrays requires exact symmetry
+    if !issuccess(cholesky(Symmetric(R1_diff); check = false))
+        # The covariance is singular if there are state variables without noise, while the filter requires a positive definite matrix
+        R1_diff += sqrt(eps(eltype(R1_diff))) * tr(R1_diff) / nx_diff * I
     end
     Σ_diff = prob.d0.Σ[xi_sv, xi_sv]
     d0_diff = SimpleMvNormal(xz0[xi_sv], Σ_diff)
