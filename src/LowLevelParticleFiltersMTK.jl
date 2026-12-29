@@ -2,6 +2,7 @@ module LowLevelParticleFiltersMTK
 
 
 using ModelingToolkit, Symbolics
+using Symbolics: unwrap
 using LowLevelParticleFilters
 using LowLevelParticleFilters: SimpleMvNormal, AbstractKalmanFilter, DAEUnscentedKalmanFilter, DirectionalMUKF, TrivialParams, MerweParams, SignalNames
 using MonteCarloMeasurements
@@ -115,7 +116,9 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     f_cont = FCont(f[1].f_oop, f_aug[1].f_oop)
 
 
-    g = output_function(iosys, outputs, inputs, disturbance_inputs; ps, checkbounds=true)
+    # Initial values are a part of the parameter object if split = true, but are not included in ps
+    ps_output = ModelingToolkit.is_split(iosys) ? parameters(iosys; initial_parameters = true) : ps
+    g = output_function(iosys, outputs, inputs, disturbance_inputs; ps = ps_output, checkbounds=true)
 
     # Handle initial distribution
     pmap = merge(Dict(disturbance_inputs .=> 0.0), Dict(pmap)) # Make sure disturbance inputs are initialized to zero if they are not explicitly provided in pmap

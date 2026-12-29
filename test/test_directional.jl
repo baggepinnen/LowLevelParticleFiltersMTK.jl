@@ -51,7 +51,7 @@ allocations(kf, u, y) = (step!(kf, u, y); @allocated step!(kf, u, y))
 
 @testset "structure" begin
     check_structure(prob)
-    @test nonlinear_dimensions(prob) == (dynamics = 2, outputs = 1)
+    @test nonlinear_dimensions(prob) == (dynamics = 2, outputs = 0)
     M = partially_linear_model(prob)
     @test partially_linear_model(remake(prob; p = prob.p)) === M # The analysis is not repeated
     probq = problem(masses, [sys.u], [sys.q, sys.y], [sys.w])
@@ -114,7 +114,7 @@ weighted(x, q) = q[1]*x^2 + q[2]*sin(x)
     csys = complete(chain)
     probc = problem(chain, [csys.u], [csys.y], [csys.w])
     check_structure(probc)
-    @test nonlinear_dimensions(probc) == (dynamics = 4, outputs = 1)
+    @test nonlinear_dimensions(probc) == (dynamics = 4, outputs = 0)
     y = simulate(get_filter(probc, UnscentedKalmanFilter), inputs)[3]
     ref = forward_trajectory(get_filter(probc, UnscentedKalmanFilter), inputs, y)
     sol = forward_trajectory(get_filter(probc, DirectionalMUKF; discretization = SeeToDee.StrangSplitting), inputs, y)
@@ -233,7 +233,7 @@ end
     probc = problem(cart, [s.u], [s.y], [s.w]; σ0 = 0.1)
     @test contains_solve(probc)
     check_structure(probc)
-    @test nonlinear_dimensions(probc) == (dynamics = 5, outputs = 1) # θ, ω and w - d*v, of nx + nw = 7
+    @test nonlinear_dimensions(probc) == (dynamics = 5, outputs = 0) # θ, ω and w - d*v, of nx + nw = 7
     ukf = get_filter(probc, UnscentedKalmanFilter)
     yc = simulate(ukf, inputs)[3] # y would be modified by CartPendulums
     ref = forward_trajectory(ukf, inputs, yc)
@@ -353,6 +353,17 @@ end
     end
     @test neglected(0.01) < 0.01
     @test log2(neglected(0.01)/neglected(0.005)) ≈ 2 atol = 0.2
+
+    # Directions provided by the user
+    ukf = get_filter(prob, UnscentedKalmanFilter)
+    y = simulate(ukf, inputs)[3]
+    ref = forward_trajectory(ukf, inputs, y)
+    V = estimate_nonlinear_directions(ref; nxn = 3).V
+    kf = get_filter(prob, DirectionalMUKF; V)
+    @test kf.V == V
+    @test kf.weight_params == LowLevelParticleFiltersMTK._default_weights(3)
+    @test forward_trajectory(kf, inputs, y).ll ≈ ref.ll rtol = 0.01
+    @test_throws ArgumentError get_filter(prob, DirectionalMUKF; V, discretization = SeeToDee.StrangSplitting)
 end
 
 @testset "parameters" begin
@@ -376,13 +387,39 @@ end
     @named linear = Linear()
     lsys = complete(linear)
     probl = problem(linear, [lsys.u], [lsys.y], [lsys.w])
-    @test nonlinear_dimensions(probl) == (dynamics = 1, outputs = 1)
+    @test nonlinear_dimensions(probl) == (dynamics = 0, outputs = 0)
     ekf = get_filter(probl, ExtendedKalmanFilter)
     y = simulate(ekf, inputs)[3]
     sol = forward_trajectory(get_filter(probl, DirectionalMUKF), inputs, y)
     ref = forward_trajectory(ekf, inputs, y)
     @test sol.x ≈ ref.x
     @test sol.R ≈ ref.R
+
+    # A linear system of equations with a right-hand side that is linear in the state, and a matrix that depends on h(r, u)
+    @component function LinearLoop(; name, h)
+        pars = @parameters a=2.0 b=1.0
+        vars = @variables x(t)=1 q(t)=1 r(t)=1 (v(t))[1:3]=ones(3) u(t)=0 w(t) y(t)
+        A = [(i == j ? 8.0 : 0.1i*j) + a + h(r, u) for i in 1:3, j in 1:3]
+        rhs = [x + u + 2w, 3q + 2x, b*q - x]
+        eqs = [
+            [sum(A[i, j]*v[j] for j in 1:3) ~ rhs[i] for i in 1:3]
+            D(x) ~ -v[1]
+            D(q) ~ u - v[2] - q
+            D(r) ~ x - r
+            y ~ x + q
+        ]
+        System(eqs, t, [x; q; r; collect(v); u; w; y], pars; name)
+    end
+    for (h, dynamics, dynamics_input) in (((r, u) -> 0, 0, 0), ((r, u) -> 0.3u, 3, 0), ((r, u) -> 0.3r, 4, 4))
+        @named loop = LinearLoop(; h)
+        s = complete(loop)
+        probl = problem(loop, [s.u], [s.y], [s.w])
+        @test occursin("safe_ldiv", string(ModelingToolkit.full_equations(probl.iosys)))
+        check_structure(probl)
+        check_structure(probl; input_dependent_A = true)
+        @test nonlinear_dimensions(probl) == (; dynamics, outputs = 0)
+        @test nonlinear_dimensions(probl; input_dependent_A = true).dynamics == dynamics_input
+    end
 end
 
 @testset "input-dependent matrices" begin
