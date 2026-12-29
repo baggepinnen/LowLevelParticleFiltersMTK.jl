@@ -39,7 +39,11 @@ LowLevelParticleFiltersMTK.nonlinear_dimensions(prob)
 ```
 i.e., the relative position and one velocity, while the state and the disturbance input together have dimension 5. The output is linear, for which the value is 0.
 
-We create the filter in two different ways. The first uses the same discretized dynamics as the `UnscentedKalmanFilter`, in this case `Rk4`, with approximate directions. In the second, the integrator `SeeToDee.StrangSplitting` is applied to the linear and the nonlinear part of the model, which results in discrete-time dynamics with exactly the same number of nonlinear directions as the continuous-time dynamics, and does not require any Jacobian.
+We compare four filters: an `UnscentedKalmanFilter`, an `ExtendedKalmanFilter`, and two variants of the `DirectionalMUKF` that differ in how the dynamics are discretized:
+- `directional` uses the discretization that was selected when `prob` was created, `Rk4`, like the first two filters. This is the default.
+- `directional_split` uses the integrator `SeeToDee.StrangSplitting` instead, which is selected by the argument `discretization`.
+
+The section [Discretization and approximate directions](@ref) describes the difference between the two variants and how to choose between them.
 ```@example DIRECTIONAL
 filters = (
     ukf               = get_filter(prob, UnscentedKalmanFilter),
@@ -58,7 +62,7 @@ end
 ```
 
 ## Discretization and approximate directions
-The discretization determines whether the directions are exact or approximate.
+The discretization determines whether the directions (linear combinations of the state) are exact or approximate. It is selected by the argument `discretization` of `get_filter`:
 
 | Filter | Order | Directions |
 |--------|-------|------------|
@@ -66,12 +70,12 @@ The discretization determines whether the directions are exact or approximate.
 | `get_filter(prob, DirectionalMUKF; discretization = SeeToDee.StrangSplitting)` | 2 | Exact |
 | `get_filter(prob, DirectionalMUKF; discretization = SeeToDee.ExponentialEuler)` | 1 | Exact |
 
-`Rk4`, like most integrators, evaluates the nonlinear functions several times during the sample interval, and the discrete-time dynamics therefore, in general, depend nonlinearly on more directions than the continuous-time dynamics. The default is to use the same number of directions as in continuous time, computed for the center of the sample interval. The neglected part of the nonlinearity is propagated using the Jacobian, as in an `ExtendedKalmanFilter`, and in general decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics.
+`StrangSplitting` and `ExponentialEuler` integrate the linear and the nonlinear part of the model separately, and the discrete-time dynamics have the same number of nonlinear directions as the continuous-time dynamics. `Rk4`, like most integrators, evaluates the nonlinear functions several times during the sample interval, and the discrete-time dynamics therefore, in general, depend nonlinearly on more directions than the continuous-time dynamics. The default is to use the same number of directions as in continuous time, computed for the center of the sample interval. The neglected part of the nonlinearity is propagated using the Jacobian, as in an `ExtendedKalmanFilter`, and in general decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics.
 
 - Use the default if accurate integration is important, e.g., for weakly damped systems with stiff nonlinear springs or long sample intervals.
 - Use `SeeToDee.StrangSplitting` if it is sufficiently accurate for the chosen sample interval. It requires fewer calculations per step, since no Jacobian is computed. `SeeToDee.ExponentialEuler` requires even fewer calculations, but is often not sufficiently accurate.
 
-The function [`estimate_nonlinear_directions`](https://baggepinnen.github.io/LowLevelParticleFilters.jl/dev/api/) of LowLevelParticleFilters computes the most significant directions of the discrete-time dynamics, and the significance of each, from the solution of a filter. Use the `UnscentedKalmanFilter` or the `DirectionalMUKF`, for which the directions refer to both the state and the disturbance inputs, with the default discretization.
+The function [`estimate_nonlinear_directions`](https://baggepinnen.github.io/LowLevelParticleFilters.jl/dev/api/) of LowLevelParticleFilters computes the most significant directions of the discrete-time dynamics, and the significance of each, from the solution of a filter. Here, we use the solution of the `UnscentedKalmanFilter`. The solution of a `DirectionalMUKF` with the default discretization can also be used. The solution of an `ExtendedKalmanFilter` is not suitable, since the resulting directions do not include the disturbance inputs.
 ```@example DIRECTIONAL
 estimate = estimate_nonlinear_directions(forward_trajectory(filters.ukf, u, y))
 estimate.neglected
