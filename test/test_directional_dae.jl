@@ -16,6 +16,9 @@ end
 cubic(r) = (s = sqrt(r^2/4 + 1/27); cbrt(r/2 + s) + cbrt(r/2 - s))
 @register_symbolic cubic(r::Real)::Real
 
+positive_log(x) = log(x) # log of Base throws a DomainError for negative numbers
+@register_symbolic positive_log(x::Real)::Real
+
 @component function Cubic(; name, explicit = false)
     pars = @parameters k=1.0
     vars = @variables a(t)=1.0 b(t)=0.5 c(t)=0 z(t) [guess = 0.6] q(t) [guess = 0.2] u(t) w(t) wb(t) y(t) yc(t)
@@ -93,6 +96,30 @@ end
     end
 end
 
+@testset "noise, array variables and several solutions" begin
+    @variables a(t)=0.0 (z(t))[1:2] [guess = [1.0, 0.0]] u(t) w(t) wz(t) y(t)
+    # z[1] = a ± 1, where the initial value determines the solution. The second equation is independent of the first one
+    model(output; noise = 0) = @named m = System([D(a) ~ 1 + w + 0z[1], 0 ~ (z[1] - a)^2 - 1 + noise, 0 ~ z[2] + z[2]^3 - u, y ~ output], t)
+    m = model(z[1])
+    s = complete(m)
+    prob = problem(m, [s.u], [s.y], [s.w]; x0map = [s.a => 0.0, s.z[1] => 1.0, s.z[2] => 0.0], split = true)
+    @test length.(getfield.(partially_linear_model(prob).algebraic.blocks, :inds)) == (1, 1)
+    @test length(partially_linear_model(prob).outputs.φ.eqs.blocks) == 1
+    # The uncertainty of the state is small compared to the distance between the solutions
+    prob = remake(prob; d0 = SimpleMvNormal(prob.d0.μ, 1e-4prob.d0.Σ), df = SimpleMvNormal(1e-4prob.df.Σ))
+    kf = get_filter(prob, DirectionalMUKF)
+    sol = StateEstimationSolution(forward_trajectory(kf, fill(SA[1.0], 31), [SA[0.1k + 1] for k in 0:30]), prob)
+    @test sol[s.z[1]] ≈ sol[s.a] .+ 1
+    @test sol[s.z[1], inds = 31:31] ≈ sol[s.z[1]][31:31]
+    @test LowLevelParticleFiltersMTK.EstimatedOutput(kf, prob, s.z[1])(sol.xt[31], SA[1.0]) ≈ sol[s.z[1]][31]
+    other = remake(prob; d0 = SimpleMvNormal(ifelse.(prob.d0.μ .== 1, -1.0, prob.d0.μ), prob.d0.Σ))
+    @test partially_linear_model(other).outputs(SA[0.0], SA[1.0], prob.p, 0.0) ≈ [-1]
+    # A disturbance input in an equation that is required for the output
+    m = model(z[1]; noise = wz)
+    s = complete(m)
+    @test_throws "outputs depend on the disturbance" get_filter(problem(m, [s.u], [s.y], [s.w, s.wz]; split = true), DirectionalMUKF)
+end
+
 @testset "solution of the algebraic equations" begin
     @variables a(t)=1.0 z(t) [guess = -40.0] u(t) w(t) y(t)
     model(residual) = @named m = System([D(a) ~ -0.1a + u + w, 0 ~ residual(z, a), y ~ z], t)
@@ -110,6 +137,13 @@ end
     # No solution, also if the residual changes sign at a discontinuity
     @test_throws "could not be solved for the variables" value(filter_for((z, a) -> z^2 + 1 + a^2))
     @test_throws "could not be solved for the variables" value(filter_for((z, a) -> 1/(z - a)))
+    @test_throws "could not be solved for the variables" value(filter_for((z, a) -> z - a + ifelse(z > a, 1.0, -1.0)))
+    # A registered function that is not defined for all points that are evaluated by the solver
+    a1, z1 = value(filter_for((z, a) -> positive_log(z + 41) - 3 + 0*a))
+    @test z1 ≈ exp(3) - 41
+    # The derivative is not defined at the solution, which is equal to the initial guess
+    kf, = filter_for((z, a) -> (z + 40)^3 - a^3)
+    @test_throws "derivatives of the algebraic variables" ForwardDiff.derivative(a -> kf.measurement(SA[a], SA[0.0], kf.p, 0.0)[1], 0.0)
     # The result of an inaccurate solver is not accepted
     _, prob, s = filter_for((z, a) -> z + z^3 - a)
     @test_throws "could not be solved for the variables" value((get_filter(prob, DirectionalMUKF; constraint_solver = (f, z0) -> z0), prob, s))

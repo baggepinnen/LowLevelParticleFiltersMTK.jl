@@ -253,9 +253,10 @@ function check_outputs(prob)
         results = Dict{Any,Any}()
         [replace_linear_solves(yi, results) for yi in _substitute_observed(prob.iosys, prob.outputs)]
     end
-    any(depends_on(Symbolics.SymbolicT[unwrap(wi) for wi in prob.disturbance_inputs]), y) && throw(ArgumentError("The outputs depend on the disturbance inputs, which is not supported by the filters. Introduce a state variable, e.g., a low-pass filter, between the disturbance and the output."))
+    check_noise(prob, y)
     y
 end
+check_noise(prob, exprs) = any(depends_on(Symbolics.SymbolicT[unwrap(wi) for wi in prob.disturbance_inputs]), exprs) && throw(ArgumentError("The outputs depend on the disturbance inputs, which is not supported by the filters. Introduce a state variable, e.g., a low-pass filter, between the disturbance and the output."))
 
 """
     (; dynamics, outputs) = partially_linear_model(prob::StateEstimationProblem; input_dependent_A = false)
@@ -285,7 +286,7 @@ function partially_linear_model(prob::StateEstimationProblem; input_dependent_A 
         end
     end
     result isa UnsupportedModelError && throw(result)
-    result
+    prob.na == 0 ? result : _select_solver(prob, result, nothing)[1] # The initial guess depends on prob.d0
 end
 
 function _partially_linear_model(prob, input_dependent, static)
@@ -345,7 +346,7 @@ end
 """
     (; dynamics, outputs) = nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
 
-The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx - prob.na + prob.nw`, and the second to `x`, where `x` consists of the differential state variables. The value is 0 for linear functions. Directions that vanish for the parameters `p` are not counted, but a nonlinear term is counted also if its coefficient is zero, such as `a*sin(x)` with `a = 0`. The number of sigma points used by default by a `DirectionalMUKF` in the prediction is `2max(dynamics, 1) + 1`, since the filter requires at least one direction, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`, which does not support algebraic equations.
+The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx - prob.na + prob.nw`, and the second to `x`, where `x` consists of the differential state variables. The value is 0 for linear functions, unless they depend on the solution of algebraic equations. Directions that vanish for the parameters `p` are not counted, but a nonlinear term is counted also if its coefficient is zero, such as `a*sin(x)` with `a = 0`. The number of sigma points used by default by a `DirectionalMUKF` in the prediction is `2max(dynamics, 1) + 1`, since the filter requires at least one direction, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`, which does not support algebraic equations.
 """
 function nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
     model = partially_linear_model(prob; input_dependent_A)
@@ -391,7 +392,7 @@ Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that u
 If the model has algebraic equations, the state of the filter consists of the differential state variables, `prob.state[prob.x_inds]`, and the algebraic equations are solved numerically each time the nonlinear part of the model is evaluated. The function `discretization` of the problem is called for the dynamics of the differential state variables, without algebraic variables, and may thus be a method for ordinary differential equations. If arguments such as `d0` are provided, they refer to the differential state variables. The algebraic variables are available through [`StateEstimationSolution`](@ref).
 - `constraint_solver`: A function `(f, z0) -> z` that returns a solution of `f(z) = 0`, where `f` returns a static vector, and `z0` is the initial guess. It is called for each set of coupled equations. The function is only called with floating-point numbers, derivatives are computed separately. The default is a damped Newton method, followed by a bracketing method for scalar equations.
 
-The initial guess is the most recent solution, or the mean of the algebraic variables in `prob.d0` if the solution fails for the former. An error is thrown if the solver fails, or if the result is not a solution. The Newton correction at the result must be small compared to the solution, or the residual of the same magnitude as rounding errors.
+The initial guess is the most recent solution, or the mean of the algebraic variables in `prob.d0` if the solution fails for the former. The result of the solver is refined by Newton iterations. An error is thrown if the solver fails, or if its result is not close to a solution.
 
 The matrices of the linear part, and the directions, are computed from the parameters `p` when the filter is created. To change the parameters, create a new filter, e.g., `get_filter(remake(prob; p), DirectionalMUKF; ...)`. The symbolic analysis is performed only once for each problem.
 

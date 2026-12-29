@@ -632,12 +632,12 @@ struct EstimatedOutput{KF, P, G}
     kf::KF
     prob::P
     g::G
-    function EstimatedOutput(kf, prob, sym)
+    function EstimatedOutput(kf, prob, sym; from_start = false) # The first call is for the initial time if from_start = true
         output_type = prob.d0.μ isa StaticArray && sym isa Vector{Num} && use_static_output(length(sym)) ? SVector : Array
         g = output_function(prob.iosys, sym, prob.inputs, prob.disturbance_inputs, prob.ps; output_type)
         check_initial_values(g.f, prob, "outputs")
         eqs = algebraic_equations(kf)
-        eqs === nothing || (g = ReducedOutput(g, AlgebraicEquations(eqs), zeros(SVector{prob.nw}))) # The state of kf does not contain the algebraic variables
+        eqs === nothing || (g = _reduce_output(g, eqs, prob, vcat(sym), from_start)) # The state of kf does not contain the algebraic variables
         new{typeof(kf), typeof(prob), typeof(g)}(kf, prob, g)
     end
 end
@@ -720,12 +720,15 @@ function Base.getindex(osol::StateEstimationSolution, sym; dist=false, Nsamples:
         end
     end
 
+    # The initial guess for the algebraic variables is the solution for the previous time
+    from_start = algebraic_equations(f) !== nothing
+    from_start && inds != eachindex(xt) && return getindex(osol, sym; dist, Nsamples)[inds]
     if dist
-        g = EstimatedOutput(f, prob, vcat(sym))# ModelingToolkit.build_explicit_observed_function(prob.iosys, vcat(sym); prob.inputs, prob.disturbance_inputs)
+        g = EstimatedOutput(f, prob, vcat(sym); from_start)# ModelingToolkit.build_explicit_observed_function(prob.iosys, vcat(sym); prob.inputs, prob.disturbance_inputs)
         timevec = range(0, step=f.Ts, length=length(xt))
         return [g(SimpleMvNormal(xt[i], Rt[i]), sol.u[i], f.p, timevec[i]) for i in inds]
     end
-    g = EstimatedOutput(f, prob, sym) # ModelingToolkit.build_explicit_observed_function(prob.iosys, sym; prob.inputs, prob.disturbance_inputs)
+    g = EstimatedOutput(f, prob, sym; from_start) # ModelingToolkit.build_explicit_observed_function(prob.iosys, sym; prob.inputs, prob.disturbance_inputs)
     timevec = range(0, step=f.Ts, length=length(xt))
     if Nsamples <= 1
         [g(xt[i], sol.u[i], f.p, timevec[i]) for i in inds]

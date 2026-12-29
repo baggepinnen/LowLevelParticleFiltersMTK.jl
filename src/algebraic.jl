@@ -44,6 +44,7 @@ _nesting(::Type{<:ForwardDiff.Dual{<:Any,V}}) where V = 1 + _nesting(V)
 _strip_dual(x) = x
 _strip_dual(x::ForwardDiff.Dual) = _strip_dual(ForwardDiff.value(x))
 _strip_dual(x::AbstractArray{<:ForwardDiff.Dual}) = map(_strip_dual, x)
+_strip_dual(x::AbstractArray{T}) where T<:Real = isconcretetype(T) ? x : map(_strip_dual, x) # May contain dual numbers
 # The parameters may be a long tuple, for which the result type of map is not inferred
 @generated function _strip_dual(x::T) where T<:Tuple
     any(P -> _nesting(P <: AbstractArray ? eltype(P) : P) > 0, fieldtypes(T)) || return :x
@@ -89,6 +90,14 @@ function _newton_step(J::SMatrix{n,n}, r) where n
     issuccess(F) && _finite(J) ? -(F \ r) : fill(eltype(r)(NaN), SVector{n})
 end
 
+# Functions may be undefined for the points that are evaluated during the search for a solution
+_evaluate(f::F, y) where F = try
+    f(y)
+catch e
+    e isa DomainError || rethrow()
+    oftype(y, y .* eltype(y)(NaN))
+end
+
 """
     y, converged = _newton(f::BlockResidual, y0)
 
@@ -96,32 +105,35 @@ Damped Newton iterations. A step is accepted if it reduces the size of the Newto
 """
 function _newton(f::F, y0; maxiters = 100) where F
     T = eltype(y0)
-    y, r = y0, f(y0)
-    scale = abs.(y0)
+    y, r = y0, _evaluate(f, y0)
     for _ in 1:maxiters
         _finite(r) || return y, false
+        all(iszero, r) && return y, true
         J = ForwardDiff.jacobian(f, y)
         Δ = _newton_step(J, r)
-        _finite(Δ) || return y, all(iszero, r)
-        scale = max.(scale, abs.(y))
-        _is_solution(f, y, r, Δ, scale, 100eps(T)) && return y + Δ, true
-        weights = max.(scale, abs.(Δ), floatmin(T))
+        _finite(Δ) || return y, _is_rounding_error(f, y, r)
+        if all(abs.(Δ) .<= 100eps(T) .* abs.(y)) || _is_rounding_error(f, y, r)
+            y⁺ = y + Δ
+            return _finite(_evaluate(f, y⁺)) ? y⁺ : y, true
+        end
+        weights = max.(abs.(y), abs.(Δ), floatmin(T))
         size, α = maximum(abs.(Δ) ./ weights), one(T)
         while true
             y⁺ = y + α * Δ
-            r⁺ = f(y⁺)
+            r⁺ = _evaluate(f, y⁺)
             if _finite(r⁺) && maximum(abs.(_newton_step(J, r⁺)) ./ weights) <= (1 - α / 4) * size
                 y, r = y⁺, r⁺
                 break
             end
             α /= 2
-            # Without progress, the current point is a solution if the remaining correction is caused by rounding errors
-            α < eps(T)^(1//3) && return y, _is_solution(f, y, r, Δ, scale, sqrt(eps(T)))
+            # Without progress, the current point is a solution if the remaining correction is caused by rounding errors. These are not
+            # proportional to y if y is close to zero
+            α < eps(T)^(1//3) && return y, all(abs.(Δ) .<= max.(eps(T)^(2//3) .* abs.(y), 10eps(T)))
         end
     end
     y, false
 end
-_is_solution(f, y, r, Δ, scale, tol) = all(abs.(Δ) .<= tol .* scale) || all(abs.(r) .<= 10eps(eltype(r)) .* _magnitude(f, y))
+_is_rounding_error(f, y, r) = all(abs.(r) .<= 10eps(eltype(r)) .* _magnitude(f, y))
 
 _solve(::Nothing, f, y0::SVector) = _newton(f, y0)
 function _solve(::Nothing, f, y0::SVector{1})
@@ -135,18 +147,18 @@ end
 Solution of a scalar equation, used if the Newton iterations fail. An interval in which the residual changes sign is searched for in the neighborhood of `y0`, and is reduced by bisection. A change of sign at a discontinuity is not accepted as a solution.
 """
 function _bracket(f::F, y0::SVector{1,T}) where {F,T}
-    g(y) = f(SVector(y))[1]
+    g(y) = _evaluate(f, SVector(y))[1]
     a = b = y0[1]
     ga = gb = g(a)
-    δ = max(abs(a), one(T)) / 1000
-    for _ in 1:60
-        signbit(ga) == signbit(gb) || break
+    δ = iszero(a) ? eps(T) : cbrt(eps(T)) * abs(a) # The scale of the solution is unknown if the initial guess is zero
+    while signbit(ga) == signbit(gb) || !isfinite(ga)
         a⁻, b⁺ = a - δ, b + δ
+        isfinite(a⁻) && isfinite(b⁺) || return y0, false
         g⁻, g⁺ = g(a⁻), g(b⁺)
-        # An interval of length δ that contains the change of sign
-        if isfinite(g⁻) && signbit(g⁻) != signbit(ga)
+        # Select one of the intervals at the ends if it contains the change of sign
+        if isfinite(ga) && isfinite(g⁻) && signbit(g⁻) != signbit(ga)
             a, b, ga, gb = a⁻, a, g⁻, ga
-        elseif isfinite(g⁺) && signbit(g⁺) != signbit(gb)
+        elseif isfinite(gb) && isfinite(g⁺) && signbit(g⁺) != signbit(gb)
             a, b, ga, gb = b, b⁺, gb, g⁺
         else
             isfinite(g⁻) && ((a, ga) = (a⁻, g⁻))
@@ -154,29 +166,37 @@ function _bracket(f::F, y0::SVector{1,T}) where {F,T}
             δ *= 2
         end
     end
-    isfinite(ga) && isfinite(gb) && signbit(ga) != signbit(gb) || return y0, false
-    largest = min(abs(ga), abs(gb)) # The residual increases when a pole is approached
-    for _ in 1:200
+    width = b - a
+    while true
         c = a + (b - a) / 2
         a < c < b || break
         gc = g(c)
-        signbit(gc) == signbit(ga) ? (a = c) : (b = c)
+        isfinite(gc) || return y0, false
+        signbit(gc) == signbit(ga) ? ((a, ga) = (c, gc)) : ((b, gb) = (c, gc))
     end
-    y = SVector(abs(g(a)) < abs(g(b)) ? a : b)
-    r = f(y)
-    Δ = _newton_step(ForwardDiff.jacobian(f, y), r)
-    y, _finite(r) && abs(r[1]) <= largest && (_finite(Δ) ? _is_solution(f, y, r, Δ, max.(abs.(y), abs.(y0)), sqrt(eps(T))) : all(iszero, r))
+    y, r = abs(ga) < abs(gb) ? (a, ga) : (b, gb)
+    # For a continuous function, the residual is much larger at some distance from the solution. This is not the case at a discontinuity
+    distance = sqrt(eps(T)) * max(abs(y), width)
+    large(r⁺) = !isfinite(r⁺) || abs(r⁺) > 100abs(r)
+    SVector(y), iszero(r) || large(g(y - distance)) && large(g(y + distance)) || _is_rounding_error(f, SVector(y), SVector(r))
 end
+
+# The result of a solver provided by the user is refined, and is accepted if it is close to a solution
 function _solve(solver, f, y0::SVector{n,T}) where {n,T}
     y = SVector{n,T}(solver(f, y0))
     _finite(y) || return y, false
-    r = f(y)
-    Δ = _newton_step(ForwardDiff.jacobian(f, y), r)
-    y, _finite(Δ) ? _is_solution(f, y, r, Δ, max.(abs.(y), abs.(y0)), eltype(y)(1e-5)) : all(iszero, r)
+    y⁺, converged = _newton(f, y)
+    y⁺, converged && all(abs.(y⁺ - y) .<= cbrt(eps(T)) .* max.(abs.(y), abs.(y⁺), abs.(y0)))
 end
 
 @noinline function _throw_not_solved(variables, y0, x)
     throw(ErrorException("The algebraic equations could not be solved for the variables ($(join(variables, ", "))), with the initial guess $(Vector(y0)). The nonlinear part of the equations was evaluated for the linear combinations of the state $(Vector(x)). Possible causes are that no solution exists for a state in which the model is evaluated, e.g., due to a large covariance of the state, or that the initial guess is not sufficiently accurate. The initial guess is given by the initial values of the algebraic variables in the problem. A solver can be provided using the keyword argument `constraint_solver` of `get_filter`."))
+end
+@noinline function _throw_singular(variables)
+    throw(ErrorException("The derivatives of the algebraic variables ($(join(variables, ", "))) are not defined, since the Jacobian of the algebraic equations with respect to these variables is singular at the solution."))
+end
+@noinline function _throw_dual(variables)
+    throw(ArgumentError("The algebraic equations for the variables ($(join(variables, ", "))) contain dual numbers that are stored in a parameter that is not a number or an array of numbers, e.g., in a struct. Derivatives with respect to such parameters are not supported for models with algebraic equations."))
 end
 
 # z where the variables of the block are replaced by the solution. ζ consists of the products of v and the columns of M and L
@@ -188,6 +208,8 @@ function _solve_block(eqs::AlgebraicEquations, b::AlgebraicBlock, ζM, ζL, z::S
     end
     values = residual(_strip_dual(z), _strip_dual(ζM), _strip_dual(ζL), _strip_dual(u), _strip_dual(p), _strip_dual(t)) # map over a tuple would prevent inference, since the function is called by map
     guess = eqs.latest[][b.inds]
+    # The type of the residual is normally inferred, in which case the function is not called
+    Base.promote_op(values, typeof(guess)) <: SVector{<:Any,<:AbstractFloat} || !(eltype(values(guess)) <: ForwardDiff.Dual) || _throw_dual(b.variables)
     y, converged = _solve(eqs.solver, values, guess)
     if !converged
         guess = eqs.initial_guess[b.inds]
@@ -195,21 +217,23 @@ function _solve_block(eqs::AlgebraicEquations, b::AlgebraicBlock, ζM, ζL, z::S
         converged || _throw_not_solved(b.variables, guess, ζL)
     end
     eqs.latest[] = _insert(eqs.latest[], y, b.inds)
-    y = _differentiate(residual(z, ζM, ζL, u, p, t), y)
+    y = _differentiate(residual(z, ζM, ζL, u, p, t), y, b.variables)
     _insert(z, y, b.inds)
 end
 
 # The solution y of f(y) = 0 is known for the values of dual numbers in f. A Newton iteration with dual numbers yields the partial
 # derivatives, according to the implicit function theorem. Each iteration doubles the order of the derivatives that are correct
-function _differentiate(f::F, y) where F
+function _differentiate(f::F, y, variables) where F
     r = f(y)
-    _differentiate(f, y, r, Val(_nesting(eltype(r))), Val(0))
+    _differentiate(f, y, r, Val(_nesting(eltype(r))), Val(0), variables)
 end
-_differentiate(f, y, r, ::Val{0}, ::Val{0}) = y
-function _differentiate(f::F, y, r, order::Val{n}, ::Val{correct}) where {F,n,correct}
+_differentiate(f, y, r, ::Val{0}, ::Val{0}, variables) = y
+function _differentiate(f::F, y, r, order::Val{n}, ::Val{correct}, variables) where {F,n,correct}
     J = ForwardDiff.jacobian(f, y)
-    y⁺ = y - (n == 1 ? map(_strip_dual, J) : J) \ r
-    2correct + 1 >= n ? y⁺ : _differentiate(f, y⁺, f(y⁺), order, Val(2correct + 1))
+    Δ = _newton_step(n == 1 ? map(_strip_dual, J) : J, r)
+    _finite(Δ) || _throw_singular(variables)
+    y⁺ = y + Δ
+    2correct + 1 >= n ? y⁺ : _differentiate(f, y⁺, f(y⁺), order, Val(2correct + 1), variables)
 end
 
 # The solution for all blocks. ζs contains the products of v and the rows of M and L for each block
@@ -269,14 +293,20 @@ function _replace_solver(f::PartiallyLinearFunction{<:Any,<:Any,<:Any,<:Any,<:Re
     PartiallyLinearFunction(f.M, f.c, f.B, f.L, φ, f.D)
 end
 
-"The continuous-time dynamics of the differential state variables"
-struct ReducedDynamics{F,E,W}
-    f::F # FCont
+"The continuous-time dynamics `f([x; w], u, p, t)` of the differential state variables as a function `(x, u, p, t, w)`"
+struct ReducedDynamics{F,W}
+    f::F
+    w0::W
+end
+(d::ReducedDynamics)(x, u, p, t, w = d.w0) = d.f([x; w], u, p, t)
+
+"The same dynamics, computed by the function `f(xz, u, p, t, w)` of the complete state descriptor. This function evaluates also the algebraic equations, and is only used if all of these are solved."
+struct DescriptorDynamics{F,E,W}
+    f::F
     eqs::E
     w0::W
 end
-(d::ReducedDynamics)(x, u, p, t) = d.f(state_descriptor(d.eqs, x, d.w0, u, p, t), u, p, t)[d.eqs.x_inds]
-(d::ReducedDynamics)(x, u, p, t, w) = d.f(state_descriptor(d.eqs, x, w, u, p, t), u, p, t, w)[d.eqs.x_inds]
+(d::DescriptorDynamics)(x, u, p, t, w = d.w0) = d.f(state_descriptor(d.eqs, x, w, u, p, t), u, p, t, w)[d.eqs.x_inds]
 
 "A function `g(xz, u, p, t)` of the complete state descriptor as a function of the differential state variables"
 struct ReducedOutput{G,E,W}
@@ -285,6 +315,13 @@ struct ReducedOutput{G,E,W}
     w0::W
 end
 (g::ReducedOutput)(x, u, p, t) = g.g(state_descriptor(g.eqs, x, g.w0, u, p, t), u, p, t)
+
+function _reduce_output(g, eqs, prob, sym, from_start)
+    guess = from_start ? eqs.initial_guess : eqs.latest[]
+    exprs = _substitute_observed(prob.iosys, sym)
+    blocks = any(o -> any(o, exprs), Occurrence.(prob.state[prob.a_inds])) ? eqs.blocks : ()
+    ReducedOutput(g, AlgebraicEquations(blocks, eqs.nv, eqs.descriptor, eqs.x_inds, eqs.solver, eqs.initial_guess, Ref(guess)), zeros(SVector{prob.nw}))
+end
 
 # The discrete-time dynamics of a filter for a model with algebraic equations, which contain the equations for use in symbolic indexing
 struct ConstrainedDynamics{D,E}
@@ -313,12 +350,15 @@ _filter_names(prob, eqs::AlgebraicEquations) = SignalNames(; x = prob.names.x[eq
 _constrain(dynamics, ::Nothing) = dynamics
 _constrain(dynamics, eqs::AlgebraicEquations) = ConstrainedDynamics(dynamics, eqs)
 _filter_dynamics(prob, _, ::Nothing) = prob.f
-_required_equations(φ, eqs) = AlgebraicEquations((), eqs.nv, eqs.descriptor, eqs.x_inds, eqs.solver, eqs.initial_guess, eqs.latest)
-_required_equations(φ::ReducedNonlinearity, _) = φ.eqs
 function _filter_dynamics(prob, dynamics, eqs::AlgebraicEquations)
-    f = ReducedDynamics(prob.f_cont, _required_equations(dynamics.φ, eqs), zeros(SVector{prob.nw}))
+    w0 = zeros(SVector{prob.nw})
+    all_solved = dynamics.φ isa ReducedNonlinearity && length(dynamics.φ.eqs.blocks) == length(eqs.blocks)
+    f = all_solved ? DescriptorDynamics(prob.f_cont, eqs, w0) : ReducedDynamics(dynamics, w0)
     ConstrainedDynamics(prob.discretize(f, collect(eachindex(prob.x_inds)), Int[], prob.x_inds), eqs)
 end
+
+# The mean of the initial distribution
+_initial_guess(prob) = SVector{prob.na}(float.(_strip_dual(mean(prob.d0))[prob.a_inds]))
 
 # The model and the algebraic equations of a filter. The state of the solver is not shared by different filters
 function _select_solver(prob, model, solver)
@@ -326,9 +366,9 @@ function _select_solver(prob, model, solver)
         solver === nothing || throw(ArgumentError("The argument constraint_solver was provided, but the model has no algebraic equations."))
         return model, nothing
     end
-    guess = oftype(model.algebraic.initial_guess, _strip_dual(mean(prob.d0))[prob.a_inds])
+    guess = _initial_guess(prob)
     eqs = AlgebraicEquations(model.algebraic; solver, guess)
-    (; dynamics = _replace_solver(model.dynamics, eqs), outputs = _replace_solver(model.outputs, eqs)), eqs
+    (; dynamics = _replace_solver(model.dynamics, eqs), outputs = _replace_solver(model.outputs, eqs), algebraic = eqs), eqs
 end
 
 ## Structure of the equations
@@ -358,6 +398,29 @@ function _blocks(incidence)
     [(equation[c], c) for c in components], depends
 end
 
+# A function that determines if an expression contains the variable v. Other elements of the same array are different variables
+struct Occurrence
+    variable::Any
+    array::Any
+    results::Dict{Any,Bool}
+end
+function Occurrence(v)
+    v = unwrap(v)
+    Occurrence(v, _is_array_element(v) ? SymbolicUtils.arguments(v)[1] : v, Dict())
+end
+function (o::Occurrence)(e)
+    e = SymbolicUtils.unwrap_const(unwrap(e))
+    e isa AbstractArray && return any(o, e)
+    e isa Symbolics.SymbolicT || return false
+    get!(o.results, e) do
+        (isequal(e, o.variable) || isequal(e, o.array)) && return true
+        SymbolicUtils.iscall(e) && !_is_initial(e) || return false
+        args = SymbolicUtils.arguments(e)
+        _is_array_element(e) && all(i -> SymbolicUtils.unwrap_const(unwrap(i)) isa Integer, args[2:end]) && isequal(args[1], o.array) && return false
+        any(o, args)
+    end
+end
+
 function _reduced_model(prob, input_dependent, static)
     (; iosys, nx, x_inds, a_inds) = prob
     length(x_inds) + length(a_inds) == nx && !isempty(x_inds) || unsupported("The model has no differential state variables.")
@@ -373,17 +436,21 @@ function _reduced_model(prob, input_dependent, static)
     residuals = [replace_linear_solves(eq.rhs - eq.lhs, results) for eq in equations[isalg]]
     y = check_outputs(prob)
 
-    contains = [depends_on([zi]) for zi in z]
+    contains = [Occurrence(zi) for zi in z]
     blocks, depends = _blocks([c(r) for r in residuals, c in contains])
     linear(exprs, v; kwargs...) = PartiallyLinearFunction(exprs, v, u, prob.ps, t; iosys, static, kwargs...)
     algebraic = map(((e, c),) -> AlgebraicBlock(linear(residuals[e], [x; w; z]), SVector{length(c)}(c), string.(z[c])), blocks)
-    guess = SVector{length(z)}(_strip_dual(mean(prob.d0))[a_inds])
+    guess = _initial_guess(prob) # Replaced by _select_solver
     indices(v) = static ? SVector{length(v)}(v) : v
     equations_for(blocks) = AlgebraicEquations(Tuple(blocks), Val(length(x) + length(w)), indices(invperm([x_inds; a_inds])), indices(x_inds), nothing, guess, Ref(guess))
-    function reduced(exprs, v; kwargs...)
+    function required_blocks(exprs)
         required = findall(c -> any(c, exprs), contains)
-        isempty(required) && return linear(exprs, v; kwargs...)
-        selected = filter(i -> any(depends[j, blocks[i][2][1]] for j in required), eachindex(blocks))
+        filter(i -> any(j -> depends[j, blocks[i][2][1]], required), eachindex(blocks))
+    end
+    check_noise(prob, vcat(Symbolics.SymbolicT[], (unwrap.(residuals[blocks[i][1]]) for i in required_blocks(y))...))
+    function reduced(exprs, v; kwargs...)
+        selected = required_blocks(exprs)
+        isempty(selected) && return linear(exprs, v; kwargs...)
         reduce_function(linear(exprs, [v; z]; kwargs...), equations_for(algebraic[selected]), Val(length(v)), zeros(SVector{length(u)}), prob.p, 0.0)
     end
     (; dynamics = reduced(rhs, [x; w]; input_dependent), outputs = reduced(y, x), algebraic = equations_for(algebraic))
