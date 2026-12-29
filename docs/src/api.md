@@ -17,3 +17,11 @@ Private = false
 ```@docs
 LowLevelParticleFiltersMTK.ParameterSetter
 ```
+
+## Structure of a model
+
+```@docs
+LowLevelParticleFiltersMTK.partially_linear_model
+LowLevelParticleFiltersMTK.nonlinear_dimensions
+LowLevelParticleFiltersMTK.UnsupportedModelError
+```
