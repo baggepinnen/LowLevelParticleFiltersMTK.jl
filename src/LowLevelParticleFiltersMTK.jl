@@ -630,18 +630,13 @@ function get_filter(prob::StateEstimationProblem, ::Type{DAEUnscentedKalmanFilte
 
     xi_sv = SVector{nx_diff}(prob.x_inds)
     ai_sv = SVector{prob.na}(prob.a_inds)
-    nx_total = prob.nx
-
-    build_lookup = ntuple(nx_total) do i
-        j = findfirst(==(i), prob.x_inds)
-        j !== nothing ? (true, j) : (false, findfirst(==(i), prob.a_inds))
-    end
+    perm = SVector{prob.nx}(invperm([prob.x_inds; prob.a_inds])) # Position in [x; z] of each element of the state
 
     get_x_z = let xi = xi_sv, ai = ai_sv
         xz -> (xz[xi], xz[ai])
     end
-    build_xz = let lookup = build_lookup, n = nx_total
-        (x, z) -> SVector{n}(ntuple(i -> (@inbounds (lookup[i][1] ? x[lookup[i][2]] : z[lookup[i][2]])), n))
+    build_xz = let perm = perm
+        (x, z) -> vcat(x, z)[perm]
     end
     residual = let f_cont = prob.f_cont, ai = ai_sv, bxz = build_xz
         (x, z, u, p, t) -> f_cont(bxz(x, z), u, p, t)[ai]

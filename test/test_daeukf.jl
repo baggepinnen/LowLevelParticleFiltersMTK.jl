@@ -94,7 +94,7 @@
     let
         xz0 = daeukf.xz
         x_part, z_part = daeukf.get_x_z(xz0)
-        @test daeukf.build_xz(x_part, z_part) ≈ xz0
+        @test (@inferred daeukf.build_xz(x_part, z_part)) ≈ xz0
         r = daeukf.residual(x_part, z_part, SA[0.0, 0.0], daeukf.p, 0.0)
         @test maximum(abs, r) < 1e-8
     end
