@@ -300,10 +300,11 @@ end
 
 Callable object returned by [`parameter_setter`](@ref). `setter(θ)` returns a parameter object with the entries corresponding to the symbols `setter.syms` replaced by the entries of `θ`.
 """
-struct ParameterSetter{IDX, P, S}
+struct ParameterSetter{IDX, P, S, F}
     p0::P
     syms::S
     inds::Vector{Int}
+    setp::F # If p0 is of type MTKParameters, the function (p, θ) that replaces the parameters, and those for which the numeric type is fixed
 end
 
 function Base.show(io::IO, s::ParameterSetter)
@@ -319,19 +320,25 @@ end
 _isin(s, collection) = any(x -> isequal(Symbolics.unwrap(x), s), collection)
 
 function _parameter_index(prob::StateEstimationProblem, sym)
+    iosys = prob.iosys
+    is_split = ModelingToolkit.is_split(iosys)
     s = Symbolics.unwrap(sym)
     i = findfirst(x -> isequal(Symbolics.unwrap(x), s), prob.ps)
     if i !== nothing
-        _isarraysym(s) && throw(ArgumentError("The parameter $s is array-valued. Array-valued parameters are not supported, declare scalar parameters instead."))
+        _isarraysym(s) && !is_split && throw(ArgumentError("The parameter $s is array-valued, which requires that the problem is constructed with `split = true`."))
         return i
     end
-    iosys = prob.iosys
-    if _is_array_element(s)
-        throw(ArgumentError("The symbol $s is an element of an array-valued parameter. Array-valued parameters are not supported, declare scalar parameters instead."))
+    array = _is_array_element(s) ? SymbolicUtils.arguments(s)[1] : s
+    if _is_array_element(s) && !_isin(s, [prob.inputs; prob.disturbance_inputs])
+        i = findfirst(x -> isequal(Symbolics.unwrap(x), array), prob.ps)
+        if i !== nothing
+            is_split || throw(ArgumentError("The symbol $s is an element of an array-valued parameter, which requires that the problem is constructed with `split = true`."))
+            return i
+        end
     end
     bp = ModelingToolkit.bound_parameters(iosys)
-    if _isin(s, bp)
-        binding = get(ModelingToolkit.bindings(iosys), s, nothing)
+    if _isin(array, bp)
+        binding = get(ModelingToolkit.bindings(iosys), array, nothing)
         bstr = binding === nothing ? "" : " (bound to $binding)"
         throw(ArgumentError("The parameter $s is a bound parameter$bstr. Its value is computed from other parameters by the generated code and it is not part of the parameter object. Set the parameters it depends on instead."))
     end
@@ -347,6 +354,9 @@ function _parameter_index(prob::StateEstimationProblem, sym)
     if _isin(s, ModelingToolkit.observables(iosys))
         throw(ArgumentError("The symbol $s is an observed variable of the problem, not a parameter."))
     end
+    if _is_initial(s)
+        throw(ArgumentError("The symbol $s is an initial value, not a parameter. The distribution of the initial state is given by `d0`, use `remake(prob; d0)` to change it. If the equations depend on `$s`, its value in the parameter object is changed by `ModelingToolkit.setp_oop(prob.iosys, [$s])(prob.p, [value])`."))
+    end
     # A symbol obtained from a model that was not completed is namespaced with the name of the model
     name = string(s)
     if occursin('₊', name)
@@ -361,20 +371,27 @@ end
 
 function _parameter_indices(prob::StateEstimationProblem, syms)
     p = prob.p
-    p isa Union{Tuple, AbstractVector} || throw(ArgumentError("The parameter object `prob.p` must be a `Tuple` or an `AbstractVector`, got $(typeof(p)). Parameter objects of other types are obtained when the problem is constructed with `split = true`, for which `ModelingToolkit.setp_oop(prob.iosys, syms)(prob.p, θ)` returns a parameter object with new values. If all parameters are scalar numbers, the problem can also be constructed with `split = false` (the default)."))
-    syms = syms isa Union{AbstractVector, Tuple} ? collect(syms) : [syms]
+    if (p isa ModelingToolkit.MTKParameters) != ModelingToolkit.is_split(prob.iosys) || !(p isa Union{Tuple, AbstractVector, ModelingToolkit.MTKParameters})
+        throw(ArgumentError("The parameter object `prob.p` must be of type `MTKParameters` if the model is compiled with `split = true`, and otherwise a `Tuple` or an `AbstractVector`, got $(typeof(p))."))
+    end
+    syms = syms isa Union{AbstractVector, Tuple} && !_isarraysym(syms) ? collect(syms) : [syms]
+    inds = Int[_parameter_index(prob, s) for s in syms]
+    if p isa ModelingToolkit.MTKParameters
+        elements(s) = _isarraysym(s) ? vec(collect(s)) : [s]
+        syms = reduce(vcat, map(elements, syms); init = Num[])
+    end
     for (j, s) in enumerate(syms)
         for k in 1:j-1
             isequal(Symbolics.unwrap(syms[k]), Symbolics.unwrap(s)) && throw(ArgumentError("The symbol $s appears more than once in `syms`."))
         end
     end
-    inds = Int[_parameter_index(prob, s) for s in syms]
+    p isa ModelingToolkit.MTKParameters && return syms, inds
     ps = prob.ps
     length(p) >= length(ps) || throw(ArgumentError("The parameter object `prob.p` has length $(length(p)), which is smaller than the number of parameters length(prob.ps) = $(length(ps)). The correspondence between `prob.p` and `prob.ps` cannot be established."))
     # The entries of p correspond to the entries of ps only if array-valued parameters are not flattened into p
     for k in 1:(isempty(inds) ? 0 : maximum(inds))
         if _isarraysym(Symbolics.unwrap(ps[k])) && !(p[k] isa AbstractArray)
-            throw(ArgumentError("The parameter object `prob.p` stores the array-valued parameter $(ps[k]) in flattened form, the correspondence between `prob.p` and `prob.ps` cannot be established. Array-valued parameters are not supported, declare scalar parameters instead."))
+            throw(ArgumentError("The parameter object `prob.p` stores the array-valued parameter $(ps[k]) in flattened form, the correspondence between `prob.p` and `prob.ps` cannot be established. Construct the problem with `split = true`."))
         end
     end
     syms, inds
@@ -384,15 +401,20 @@ end
     setter = parameter_setter(prob::StateEstimationProblem, syms)
     p = setter(θ)
 
-Return a callable object that maps a parameter vector `θ` to a parameter object for `prob`. The returned parameter object is a copy of `prob.p` with the entries corresponding to the symbolic parameters `syms` replaced by the corresponding entries of `θ`, such that `length(θ) == length(syms)`. The result is intended to be passed to [`remake`](@ref) or to the `p` keyword of [`get_filter`](@ref), e.g.,
+Return a callable object that maps a parameter vector `θ` to a parameter object for `prob`. The returned parameter object is a copy of `prob.p` with the entries corresponding to the symbolic parameters `syms` replaced by the corresponding entries of `θ`, such that `length(θ) == length(syms)` if all parameters are scalar. The result is intended to be passed to [`remake`](@ref) or to the `p` keyword of [`get_filter`](@ref), e.g.,
 ```julia
 setter = parameter_setter(prob, [cmodel.c, cmodel.k])
 filt = get_filter(remake(prob; p = setter(θ)), UnscentedKalmanFilter)
 ```
 
-The returned parameter object has the same container type as `prob.p`. If `prob.p` is a `Tuple` (the default), the entries that are not replaced are kept as they are, and the replaced entries take the types of the entries of `θ`, which makes the setter suitable for use with automatic differentiation, e.g., using `ForwardDiff`. The construction of the tuple is type stable. If `prob.p` is an `AbstractVector`, a copy with the element type promoted to accommodate the entries of `θ` is returned.
+Array-valued parameters, and elements of such parameters, are supported if the problem is constructed with `split = true` (the default). An array-valued parameter in `syms` corresponds to as many consecutive entries of `θ` as the array has elements, in column-major order.
 
-The symbols in `syms` are given as symbolic variables of the completed model, e.g., `complete(model).k`. Bound parameters (parameters defined as expressions of other parameters), inputs, disturbance inputs, state variables, observed variables and array-valued parameters are not supported and result in an `ArgumentError`. Bound parameters are recomputed from the parameters they depend on by the generated code.
+The returned parameter object has the same container type as `prob.p`, and `θ` may contain, e.g., `ForwardDiff.Dual` numbers.
+- `MTKParameters` (`split = true`): The element type of the array that stores the numeric parameters is promoted to accommodate the entries of `θ`. The numeric type of a parameter that is declared with another type than `Real`, such as `n::Int`, or with the metadata `[tunable = false]`, is not changed. The entries of `θ` must be convertible to this type, and differentiation with respect to such parameters results in an `ArgumentError`.
+- `Tuple` (`split = false`): The entries that are not replaced are kept as they are, and the replaced entries take the types of the entries of `θ`. The construction of the tuple is type stable.
+- `AbstractVector`: The element type is promoted to accommodate the entries of `θ`.
+
+The symbols in `syms` are given as symbolic variables of the completed model, e.g., `complete(model).k`. Bound parameters (parameters defined as expressions of other parameters), inputs, disturbance inputs, state variables and observed variables are not supported and result in an `ArgumentError`. Bound parameters are recomputed from the parameters they depend on by the generated code.
 
 See also [`get_parameters`](@ref) to obtain the current values of the parameters, e.g., as an initial guess for `θ`.
 """
@@ -407,25 +429,31 @@ function parameter_setter(prob::StateEstimationProblem, syms)
     else
         IDX = nothing
     end
-    ParameterSetter{IDX, typeof(p0), typeof(syms)}(p0, syms, inds)
+    setp = nothing
+    if p0 isa ModelingToolkit.MTKParameters
+        fixed = filter(sym -> !(ModelingToolkit.parameter_index(prob.iosys, sym).portion isa ModelingToolkit.SciMLStructures.Tunable), syms)
+        setp = (; set = ModelingToolkit.setp_oop(prob.iosys, syms), fixed)
+    end
+    ParameterSetter{IDX, typeof(p0), typeof(syms), typeof(setp)}(p0, syms, inds, setp)
 end
 
 """
     get_parameters(prob::StateEstimationProblem, syms)
 
-Return a vector containing the current values of the parameters `syms` in `prob.p`. The result is, e.g., useful as an initial guess for the parameter vector `θ` passed to a setter obtained from [`parameter_setter`](@ref). The same restrictions on `syms` as for `parameter_setter` apply.
+Return a vector containing the current values of the parameters `syms` in `prob.p`. The result is, e.g., useful as an initial guess for the parameter vector `θ` passed to a setter obtained from [`parameter_setter`](@ref). The values are ordered as the entries of `θ`, and the same restrictions on `syms` as for `parameter_setter` apply.
 """
 function get_parameters(prob::StateEstimationProblem, syms)
-    _, inds = _parameter_indices(prob, syms)
+    syms, inds = _parameter_indices(prob, syms)
+    prob.p isa ModelingToolkit.MTKParameters && return ModelingToolkit.getp(prob.iosys, syms)(prob.p)
     [prob.p[i] for i in inds]
 end
 
 @noinline function _throw_length_mismatch(s::ParameterSetter, θ)
-    throw(ArgumentError("The parameter vector has length $(length(θ)), but the setter was constructed for $(length(s.inds)) parameters $(s.syms)."))
+    throw(ArgumentError("The parameter vector has length $(length(θ)), but the setter was constructed for $(length(s.syms)) parameters $(s.syms)."))
 end
 
 function (s::ParameterSetter)(θ)
-    length(θ) == length(s.inds) || _throw_length_mismatch(s, θ)
+    length(θ) == length(s.syms) || _throw_length_mismatch(s, θ)
     _set_parameters(s, θ)
 end
 
@@ -435,6 +463,15 @@ end
         p0 = s.p0
         tuple($(exprs...))
     end
+end
+
+function _set_parameters(s::ParameterSetter{nothing, <:ModelingToolkit.MTKParameters}, θ)
+    eltype(θ) <: ForwardDiff.Dual && !isempty(s.setp.fixed) && _throw_fixed_type(s)
+    s.setp.set(s.p0, θ)
+end
+
+@noinline function _throw_fixed_type(s::ParameterSetter)
+    throw(ArgumentError("Differentiation with respect to the parameters $(s.setp.fixed) is not supported, since they are declared with a type other than `Real`, or with the metadata `[tunable = false]`. Omit the declaration, or, if all parameters are scalar numbers, construct the problem with `split = false`."))
 end
 
 function _set_parameters(s::ParameterSetter{nothing, <:AbstractVector}, θ)
