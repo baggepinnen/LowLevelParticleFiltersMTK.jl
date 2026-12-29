@@ -315,6 +315,8 @@ function _independent_directions(L)
     magnitude(v) = maximum(M -> maximum(abs, M), _value_and_partials(reshape(v, 1, :)))
     basis, dependent = Vector{T}[], Vector{T}[]
     function include_direction!(v)
+        scale = maximum(abs, _value_and_partials(reshape(v, 1, :))[1])
+        iszero(scale) || (v /= scale)
         r = _orthogonal_component(v, basis)
         value, partials... = _value_and_partials(reshape(r, 1, :))
         if norm(value) > 100eps(eltype(value)) * norm(_value_and_partials(reshape(v, 1, :))[1])
