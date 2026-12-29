@@ -1,16 +1,19 @@
 module LowLevelParticleFiltersMTK
 
 
-using ModelingToolkit
+using ModelingToolkit, Symbolics
+using Symbolics: unwrap
 using LowLevelParticleFilters
-using LowLevelParticleFilters: SimpleMvNormal, AbstractKalmanFilter, DAEUnscentedKalmanFilter
+using LowLevelParticleFilters: SimpleMvNormal, AbstractKalmanFilter, DAEUnscentedKalmanFilter, DirectionalMUKF, TrivialParams, MerweParams, SignalNames
 using MonteCarloMeasurements
+using MonteCarloMeasurements: bymap
 using Distributions
 using ForwardDiff
 using LinearAlgebra, Statistics
 using StaticArrays
 using RecipesBase
-using ModelingToolkit: generate_control_function, build_explicit_observed_function
+using ModelingToolkit: generate_control_function, build_explicit_observed_function, SymbolicUtils, ModelingToolkitBase, MTKTearing
+using ModelingToolkit.StructuralTransformations: DefaultReassembleAlgorithm
 import ModelingToolkit: parameters
 import SciMLBase
 using SciMLBase: remake
@@ -19,6 +22,13 @@ export StateEstimationProblem, StateEstimationSolution, get_filter, propagate_di
 export remake, parameter_setter, get_parameters
 
 ModelingToolkit.parameters(f::LowLevelParticleFilters.AbstractFilter) = LowLevelParticleFilters.parameters(f)
+
+# Results of partially_linear_model, computed when first used and shared by problems created by remake
+struct StructureCache
+    lock::ReentrantLock
+    models::Dict{Any,Any}
+end
+StructureCache() = StructureCache(ReentrantLock(), Dict())
 
 struct StateEstimationProblem
     model
@@ -44,7 +54,9 @@ struct StateEstimationProblem
     d0
     Ts
     names
+    structure::StructureCache
 end
+StateEstimationProblem(args::Vararg{Any,23}) = StateEstimationProblem(args..., StructureCache())
 
 # Static arrays are used for small outputs only, the compilation time of operations on static matrices increases rapidly with the size of the matrices.
 const MAX_STATIC_OUTPUTS = 10
@@ -68,8 +80,10 @@ A structure representing a state-estimation problem.
 - `σ0`: The standard deviation of the initial state. This is used when `x0map` is not provided or when the values in `x0map` are scalars.
 - `pmap`: A dictionary mapping symbolic variables to their values. If a variable is not provided, it is assumed to be initialized to zero.
 - `init`: If `true`, the initial state is computed using an initialization problem. If `false`, the initial state is computed using the `get_u0` function.
-- `static`: If `true`, static arrays are used for the mean and covariance matrix of the initial state. The output function `prob.g` then returns an `SVector` if the covariance matrix of `dg` is a static array or the number of outputs is at most $(MAX_STATIC_OUTPUTS), and otherwise a `Vector`. If `false`, or if there are no outputs, `prob.g` returns a `Vector`.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, default matches MTK's `true`.
+- `static`: If `true` (default), static arrays are used for the state and the covariance matrix, and the output function `prob.g` returns an `SVector` if the covariance matrix of `dg` is a static array or the number of outputs is at most $(MAX_STATIC_OUTPUTS). Otherwise, or if there are no outputs, `prob.g` returns a `Vector`. Use `static = false` for models with a large state dimension, for which the compilation time with static arrays is long.
+- `split`: If `false` (default), the parameter object `prob.p` is a tuple in which the first entries are the values of `prob.ps`, possibly followed by additional entries, such as initial values. If `true`, it is of type `ModelingToolkit.MTKParameters`, which is required for models with struct-valued parameters, and for models with array-valued parameters unless `init = true`.
+- `inline_linear_sccs`: If `true` (default), algebraic equations that are linear in the algebraic variables, e.g., accelerations determined by a mass matrix, are solved as a part of the dynamics. The corresponding variables are then not a part of the state. This can fail for models with nonlinear algebraic equations, for which ModelingToolkit may report a cycle in the equations. If `false`, these equations may remain as algebraic equations, which requires a filter that supports them, such as the `DAEUnscentedKalmanFilter`. The option has no effect if `model` is already compiled, or if the keyword argument `reassemble_alg` of `mtkcompile` is provided.
 - `xscalemap`: A dictionary mapping state variables to scaling factors. This is used to scale the state variables during integration to improve numerical stability. If a variable is not provided, it is assumed to have a scaling factor of 1.0. If provided, `discretization` is a function with signature `discretization(f_cont, Ts, x_inds, alg_inds, nu, scale_x)` where `scale_x` is a vector of scaling factors for the state variables.
 
 ## Usage:
@@ -82,12 +96,13 @@ sol       = StateEstimationSolution(filtersol, prob)   # Package into higher-lev
 plot(sol, idxs=[prob.state; prob.outputs; prob.inputs]) # Plot the solution
 ```
 """
-function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = false, simplify=false, force_SA=true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
+function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = false, simplify=false, force_SA=true, inline_linear_sccs = true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
 
     # We always generate two versions of the dynamics function, the difference between them is that one has a signature augmented with disturbance inputs w, f(x,u,p,t,w), and the other does not, f(x,u,p,t).
     # The particular filter used for estimation dictates which version of the dynamics function will be used.
     if !ModelingToolkit.isscheduled(model)
-        model = mtkcompile(model; inputs, outputs, disturbance_inputs, simplify, split, kwargs...)
+        reassemble_alg = DefaultReassembleAlgorithm(; inline_linear_sccs, analytical_linear_scc_limit = 1)
+        model = mtkcompile(model; inputs, outputs, disturbance_inputs, simplify, split, reassemble_alg, kwargs...)
     end
     f, x_sym, ps, iosys = generate_control_function(model, inputs, disturbance_inputs; simplify, split, force_SA, disturbance_argument=false, kwargs...);
     f_aug, _ = generate_control_function(model, inputs, disturbance_inputs; simplify, split, force_SA, disturbance_argument=true, kwargs...);
@@ -105,7 +120,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
 
     static_R2 = ny > 0 && hasproperty(dg, :Σ) && parent(dg.Σ) isa StaticArray # The parent of, e.g., Diagonal is the array of its elements
     output_type = static && (static_R2 || use_static_output(ny)) ? SVector : Array
-    g = build_explicit_observed_function(iosys, outputs; inputs, ps, disturbance_inputs, disturbance_argument=false, checkbounds=true, output_type)
+    g = output_function(iosys, outputs, inputs, disturbance_inputs; ps = with_initial_parameters(iosys, ps), checkbounds=true, output_type)
 
     # Handle initial distribution
     pmap = merge(Dict(disturbance_inputs .=> 0.0), Dict(pmap)) # Make sure disturbance inputs are initialized to zero if they are not explicitly provided in pmap
@@ -131,13 +146,20 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     # Merge x0map and pmap into a single op mapping for InitializationProblem
     op = Dict(x0map)
     inputmap = Dict([inputs .=> 0.0; disturbance_inputs .=> 0.0]) # Ensure inputs are initialized to zero if not provided
-    op = merge(inputmap, op, pmap)
+    # Work arrays used for the solution of linear systems of equations as a part of the dynamics (inline_linear_sccs = true)
+    work_arrays = SymbolicUtils.getmetadata(iosys, ModelingToolkitBase.DiffCacheParams, Dict{Any,Int}())
+    op = merge(inputmap, op, pmap, Dict(k => 0.0 for k in keys(work_arrays)))
     if init
         initprob = ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined)
         initsol = solve(initprob)
         # Read parameters from the solution, not the problem: initialization may solve
         # for parameter values, in which case initprob.ps[p] returns the pre-solve guess.
-        p = Tuple(initsol.ps[p] for p in ps)
+        if ModelingToolkit.is_split(iosys)
+            values = Dict(pi => initsol.ps[pi] for pi in parameters(iosys) if !haskey(work_arrays, pi))
+            p = ModelingToolkit.ODEProblem(iosys, merge(op, values), (0.0, Ts); warn_initialize_determined).p
+        else
+            p = Tuple(initsol.ps[p] for p in ps)
+        end
         x0 = SVector{nx}(initsol[x_sym])
     else
         prob = ModelingToolkit.ODEProblem(iosys, op, (0.0, Ts); warn_initialize_determined)
@@ -146,6 +168,13 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
         # x0 = SVector{nx}(ModelingToolkit.get_u0(iosys, op))
         # p0 = ModelingToolkit.get_p(iosys, op)
         p = p0 isa AbstractVector ? tuple(p0...) : p0
+    end
+
+    if !isempty(work_arrays) && p isa Tuple
+        p = ntuple(length(p)) do i
+            n = i <= length(ps) ? get(work_arrays, Symbolics.unwrap(ps[i]), nothing) : nothing
+            n === nothing ? p[i] : WorkArray(ModelingToolkitBase.DiffCache(zeros(n)))
+        end
     end
 
     if dists
@@ -168,7 +197,32 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
 
     names = SignalNames(x = string.(x_sym), u = string.(inputs), y = string.(outputs), name = "")
 
-    StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g.f_oop, ps, p, df, dg, d0, Ts, names)
+    StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g, ps, p, df, dg, d0, Ts, names)
+end
+
+# Array that the generated code writes to when a linear system of equations is solved. Each filter has its own work arrays, such
+# that different filters can be used in different threads
+const WorkArray = ModelingToolkitBase.DiffCacheAllocatorAPIWrapper
+copy_work_arrays(p) = p
+copy_work_arrays(p::Tuple) = map(pi -> pi isa WorkArray ? deepcopy(pi) : pi, p)
+copy_work_arrays(p::ModelingToolkit.MTKParameters) = isempty(p.caches) ? p : ModelingToolkit.MTKParameters(p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, deepcopy(p.caches))
+
+# Initial values are a part of the parameter object if split = true, but are not included in ps
+function with_initial_parameters(iosys, ps)
+    ModelingToolkit.is_split(iosys) || return ps
+    [Symbolics.unwrap.(ps); setdiff(parameters(iosys; initial_parameters = true), parameters(iosys))]
+end
+
+# Output function (x, u, p, t) for which the disturbance inputs are zero. The disturbance inputs may occur in the generated code
+# also if the outputs do not depend on them, since the numeric type of the work arrays is determined from all inputs
+struct OutputFunction{F,W} <: Function
+    f::F
+    w0::W
+end
+(g::OutputFunction)(x, u, p, t) = g.f(x, u, p, t, g.w0)
+function output_function(iosys, sym, inputs, disturbance_inputs; kwargs...)
+    f = build_explicit_observed_function(iosys, sym; inputs, disturbance_inputs, disturbance_argument = true, kwargs...)
+    OutputFunction(hasproperty(f, :f_oop) ? f.f_oop : f, zeros(SVector{length(disturbance_inputs)}))
 end
 
 struct FCont{F,FA}
@@ -186,6 +240,7 @@ end
 _numeric_eltype(x::Number) = typeof(x)
 _numeric_eltype(x::AbstractArray{<:Number}) = eltype(x)
 _numeric_eltype(x::Tuple) = mapreduce(_numeric_eltype, promote_type, x; init=Union{})
+_numeric_eltype(p::ModelingToolkit.MTKParameters) = _numeric_eltype((p.tunable, p.initials, p.discrete, p.constant))
 _numeric_eltype(x) = Union{}
 
 _cov_eltype(d) = hasproperty(d, :Σ) ? eltype(d.Σ) : Union{}
@@ -214,7 +269,7 @@ function SciMLBase.remake(prob::StateEstimationProblem; p = prob.p, df = prob.df
             SimpleMvNormal(T.(d00.μ), T.(d00.Σ))
         end
     end
-    StateEstimationProblem(prob.model, prob.iosys, prob.inputs, prob.outputs, prob.disturbance_inputs, prob.state, prob.nx, prob.nu, prob.ny, prob.nw, prob.na, prob.x_inds, prob.a_inds, prob.f, prob.f_cont, prob.g, prob.ps, p, df, dg, d0, prob.Ts, prob.names)
+    StateEstimationProblem(prob.model, prob.iosys, prob.inputs, prob.outputs, prob.disturbance_inputs, prob.state, prob.nx, prob.nu, prob.ny, prob.nw, prob.na, prob.x_inds, prob.a_inds, prob.f, prob.f_cont, prob.g, prob.ps, p, df, dg, d0, prob.Ts, prob.names, prob.structure)
 end
 
 
@@ -284,7 +339,7 @@ end
 
 function _parameter_indices(prob::StateEstimationProblem, syms)
     p = prob.p
-    p isa Union{Tuple, AbstractVector} || throw(ArgumentError("The parameter object `prob.p` must be a `Tuple` or an `AbstractVector`, got $(typeof(p)). Parameter objects of other types are obtained when the problem is constructed with `split = true`, construct the problem with `split = false` (the default) instead."))
+    p isa Union{Tuple, AbstractVector} || throw(ArgumentError("The parameter object `prob.p` must be a `Tuple` or an `AbstractVector`, got $(typeof(p)). Parameter objects of other types are obtained when the problem is constructed with `split = true`, for which `ModelingToolkit.setp_oop(prob.iosys, syms)(prob.p, θ)` returns a parameter object with new values. If all parameters are scalar numbers, the problem can also be constructed with `split = false` (the default)."))
     syms = syms isa Union{AbstractVector, Tuple} ? collect(syms) : [syms]
     for (j, s) in enumerate(syms)
         for k in 1:j-1
@@ -384,6 +439,7 @@ If `constant_R1=true`, the dynamics noise covariance matrix `R1` is assumed to b
 The `UnscentedKalmanFilter` propagates the disturbance inputs through the dynamics using augmented sigma points, its `R1` is the covariance of `prob.df`, of size `nw × nw`.
 """
 function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1=true, kwargs...)
+    check_outputs(prob)
     R1mat = prob.df.Σ
     w0 = SVector(zeros(prob.nw)...) # type instability here
     R1 = function (x,u,p,t)
@@ -394,11 +450,12 @@ function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; 
         R1c = R1(mean(prob.d0), zeros(prob.nu), p, 0.0)
         R1 = R1c
     end
-    ExtendedKalmanFilter(prob.f, prob.g, R1, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p, names = SignalNames(prob.names, "EKF"), kwargs...)
+    ExtendedKalmanFilter(prob.f, prob.g, R1, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "EKF"), kwargs...)
 end
 
 function get_filter(prob::StateEstimationProblem, ::Type{UnscentedKalmanFilter}; p = prob.p, kwargs...)
-    UnscentedKalmanFilter{false,false,true,false}(prob.f, prob.g, prob.df.Σ, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p, names = SignalNames(prob.names, "UKF"), kwargs...)
+    check_outputs(prob)
+    UnscentedKalmanFilter{false,false,true,false}(prob.f, prob.g, prob.df.Σ, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "UKF"), kwargs...)
 end
 
 """
@@ -440,7 +497,8 @@ or provide a consistent `x0map`.
 """
 function get_filter(prob::StateEstimationProblem, ::Type{DAEUnscentedKalmanFilter};
                     constraint_solver, p = prob.p, kwargs...)
-    prob.na > 0 || error("Model has no algebraic equations; use UnscentedKalmanFilter instead.")
+    prob.na > 0 || error("Model has no algebraic equations; use UnscentedKalmanFilter instead. Algebraic equations that are linear in the algebraic variables are solved as a part of the dynamics unless the problem is created with `inline_linear_sccs = false`.")
+    check_outputs(prob)
     nx_diff = length(prob.x_inds)
 
     xi_sv = SVector{nx_diff}(prob.x_inds)
@@ -496,7 +554,7 @@ function get_filter(prob::StateEstimationProblem, ::Type{DAEUnscentedKalmanFilte
 
     DAEUnscentedKalmanFilter(prob.f, prob.g, residual, get_x_z, build_xz,
                              R1_diff, prob.dg.Σ, d0_diff;
-                             xz0, nu=prob.nu, ny=prob.ny, Ts=prob.Ts, p,
+                             xz0, nu=prob.nu, ny=prob.ny, Ts=prob.Ts, p = copy_work_arrays(p),
                              constraint_solver,
                              names = SignalNames(prob.names, "DAEUKF"),
                              kwargs...)
@@ -559,7 +617,7 @@ struct EstimatedOutput{KF, P, G}
     g::G
     function EstimatedOutput(kf, prob, sym)
         output_type = prob.d0.μ isa StaticArray && sym isa Vector{Num} && use_static_output(length(sym)) ? SVector : Array
-        g = ModelingToolkit.build_explicit_observed_function(prob.iosys, sym; prob.inputs, prob.disturbance_inputs, output_type)
+        g = output_function(prob.iosys, sym, prob.inputs, prob.disturbance_inputs; output_type)
         new{typeof(kf), typeof(prob), typeof(g)}(kf, prob, g)
     end
 end
@@ -652,7 +710,7 @@ function Base.getindex(osol::StateEstimationSolution, sym; dist=false, Nsamples:
     if Nsamples <= 1
         [g(xt[i], sol.u[i], f.p, timevec[i]) for i in inds]
     else
-        [g(Particles(Nsamples, MvNormal(xt[i], Rt[i])), sol.u[i], f.p, timevec[i]) for i in inds]
+        [bymap(x -> g(x, sol.u[i], f.p, timevec[i]), Particles(Nsamples, MvNormal(xt[i], Rt[i]))) for i in inds] # One function call per sample
     end
 end
 
@@ -978,5 +1036,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
 
 end
     
+
+include("partially_linear.jl")
 
 end
