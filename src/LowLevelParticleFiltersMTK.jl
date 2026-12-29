@@ -152,8 +152,8 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     # If init = false, the values in the parameter object are ordered as parameters(iosys), while the generated functions use the order
     # of ps. The work arrays are inserted at their positions in ps below
     if !init && !ModelingToolkit.is_split(iosys) && !all(((pi, qi),) -> isequal(pi, qi) || haskey(work_arrays, Symbolics.unwrap(pi)), zip(ps, parameters(iosys)))
-        other_inputs = setdiff(ModelingToolkit.inputs(iosys), Symbolics.unwrap.([inputs; disturbance_inputs]))
-        throw(ArgumentError("The model was compiled with the inputs $(join(other_inputs, ", ")), which are not among the inputs or disturbance inputs of the problem. This is not supported for `split = false`, since the values of the parameters would be read from the wrong elements of the parameter object. Compile the model with the same inputs as those of the problem, or with `split = true`."))
+        list(v) = join(v, ", ")
+        throw(ArgumentError("The model was compiled with the inputs ($(list(ModelingToolkit.inputs(iosys)))), which differ from the inputs and disturbance inputs of the problem, ($(list([inputs; disturbance_inputs]))). This is not supported for `split = false`, since the values of the parameters would be read from the wrong elements of the parameter object. Compile the model with the same inputs as those of the problem, or with `split = true`."))
     end
     op = merge(inputmap, op, pmap, Dict(k => 0.0 for k in keys(work_arrays)))
     if init
