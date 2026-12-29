@@ -601,21 +601,18 @@ the resulting `prob.f` is forwarded directly as the DAE UKF's `dynamics`.
 The parameter object `p` defaults to `prob.p`. It is stored in the filter and used to compute
 `Bw` below. See [`remake`](@ref) for replacement of the parameters of the problem.
 
-The number of disturbance inputs `nw` may differ from the differential-state count `nx_diff`:
+The covariance of the noise that is added to the differential state variables in each time step is
+`R1 = Bw · prob.df.Σ · Bwᵀ`, where `Bw` is the Jacobian of the right-hand sides of the differential
+equations in *continuous time*, `prob.f_cont`, with respect to the disturbance inputs, evaluated at the
+mean of `prob.d0`, `u = 0` and constant algebraic variables. `prob.df.Σ` is thus the variance per time
+step of the noise of a state variable whose derivative contains the disturbance input with coefficient 1.
+This differs from the other filters, see [Dynamics noise](@ref).
 
-- When `nw == nx_diff`, `prob.df.Σ` is used directly as the process-noise covariance on the
-  differential state (treated as variance-per-step). This is the natural convention when each
-  disturbance input maps 1-to-1 onto one differential state.
-- When `nw != nx_diff`, the wrapper linearizes the *continuous-time* RHS `prob.f_cont` w.r.t. the
-  disturbance inputs to obtain `Bw = ∂(f_cont)/∂w` (size `nx_diff × nw`), and uses
-  `R1_diff = Bw · prob.df.Σ · Bwᵀ` as the effective process-noise covariance on the differential
-  state. `Bw` is a "select" matrix in the typical case where each `w_i` enters one force
-  equation directly: a row of zeros for kinematic-relation states like `D(x) = vx`, and a 1 on
-  whichever input drives a given force equation. So `prob.df.Σ` keeps its variance-per-step
-  interpretation — it just gets routed onto the diff states whose RHS actually contains a
-  disturbance input. This is necessary for index-3 mechanical systems with `dim Q ≥ 2`, where
-  only the lowest-order (force) equations admit Pantelides-safe noise placement (typically
-  `nw = dim Q + 1 < nx_diff`).
+The number of disturbance inputs `nw` may differ from the number of differential state variables. For
+index-3 mechanical systems with `dim Q ≥ 2`, only the lowest-order (force) equations admit
+Pantelides-safe noise placement, and the rows of `Bw` that correspond to kinematic relations such as
+`D(x) = vx` are zero. If `R1` is singular, a small multiple of the identity matrix is added. A disturbance
+input that occurs in algebraic equations only does not contribute to `R1`.
 
 Initial state should be on the constraint manifold; pass `init=true` to `StateEstimationProblem`
 or provide a consistent `x0map`.
@@ -646,33 +643,15 @@ function get_filter(prob::StateEstimationProblem, ::Type{DAEUnscentedKalmanFilte
     end
 
     xz0 = mean(prob.d0)
-    # When nw == nx_diff, use df.Σ directly as the state-noise covariance per step.
-    # When they differ, project disturbance-input noise onto the differential state
-    # via the discretized dynamics Jacobian Bw = ∂(prob.f)/∂w evaluated at the IC.
-    R1_diff = if prob.nw == nx_diff
-        prob.df.Σ
-    else
-        w0 = SVector(zeros(prob.nw)...)
-        # Use the CONTINUOUS-time noise gain Bw = ∂(f_cont)/∂w, not the discrete
-        # one ∂(f_disc)/∂w ≈ Ts·∂(f_cont)/∂w. With the discrete Jacobian,
-        # Bw·R1·Bw' picks up a Ts² factor that collapses the effective state
-        # noise. The continuous gain treats prob.df.Σ as the per-step variance
-        # of the disturbance input — matching the nw==nx_diff convention where
-        # df.Σ is used directly as the state-noise covariance per step. The
-        # continuous form also makes Bw a simple "select" matrix (entry 1
-        # where w_i appears in D(state_j) — entry 0 elsewhere), so the
-        # projection puts R1's variance directly on the relevant diff states.
-        Bw = ForwardDiff.jacobian(w -> prob.f_cont(promote_type(eltype(w), eltype(xz0)).(xz0), zeros(prob.nu), p, 0.0, w)[xi_sv], w0)
-        M = Bw * prob.df.Σ * Bw'
-        # Symmetrize (StaticArrays cholesky enforces exact Hermitian, and the
-        # triple product picks up floating-point asymmetry on the order of
-        # eps()·norm(M)). When nw < nx_diff the projection is rank-deficient
-        # (rank ≤ nw); add a small diagonal regularizer to keep it strictly PD
-        # so the filter's cholesky succeeds. ε is scaled to the trace so it's
-        # imperceptible relative to the physical noise.
-        Msym = (M + M') / 2
-        ε = sqrt(eps(eltype(Msym))) * tr(Msym) / nx_diff
-        Msym + ε * I
+    # The continuous-time gain is used, since prob.df.Σ is the variance per time step of the noise added to the state. The gain of the
+    # discretized dynamics is approximately proportional to Ts
+    w0 = zeros(SVector{prob.nw})
+    Bw = ForwardDiff.jacobian(w -> prob.f_cont(promote_type(eltype(w), eltype(xz0)).(xz0), zeros(prob.nu), p, 0.0, w)[xi_sv], w0)
+    M = Bw * prob.df.Σ * Bw'
+    R1_diff = (M + M') / 2 # The factorization of static arrays requires exact symmetry
+    if !issuccess(cholesky(Symmetric(R1_diff); check = false))
+        # The covariance is singular if there are state variables without noise, while the filter requires a positive definite matrix
+        R1_diff += sqrt(eps(eltype(R1_diff))) * tr(R1_diff) / nx_diff * I
     end
     Σ_diff = prob.d0.Σ[xi_sv, xi_sv]
     d0_diff = SimpleMvNormal(xz0[xi_sv], Σ_diff)
