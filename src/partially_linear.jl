@@ -227,11 +227,17 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_depend
     PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables), D)
 end
 
-function _substitute_observed(iosys, exprs)
+# The expressions that define observed variables and bound parameters
+function _definitions(iosys)
     subs = Dict{Any,Any}(unwrap(eq.lhs) => eq.rhs for eq in ModelingToolkit.observed(iosys))
     for (k, v) in ModelingToolkit.bindings(iosys)
         v === missing || SymbolicUtils.unwrap_const(unwrap(v)) === missing || (subs[unwrap(k)] = v)
     end
+    subs
+end
+
+function _substitute_observed(iosys, exprs)
+    subs = _definitions(iosys)
     map(e -> unwrap(Symbolics.fixpoint_sub(e, subs, ModelingToolkit.Initial)), exprs) # The argument of Initial is not substituted
 end
 

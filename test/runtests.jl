@@ -233,6 +233,24 @@ end
 end
 
 
+@testset "initial values and array elements as inputs" begin
+    @variables x(t)=2.0 z(t) y(t) w(t) (v(t))[1:2]=zeros(2)
+    function initial_problem(dynamics, output; split)
+        @named model = System([D(x) ~ dynamics + v[1] + w, z ~ x^2 * Initial(x), y ~ output + v[2]], t, [x; z; y; w; collect(v)], [Initial(x)])
+        StateEstimationProblem(model, [v[1], v[2]], [y]; disturbance_inputs = [w], df, dg, discretization, Ts, split)
+    end
+    for args in ((-x, Initial(x)*x), (-x, z), (-x + z, x))
+        @test_throws "split = true" initial_problem(args...; split = false)
+    end
+    @test_throws "split = true" EstimatedOutput(ekf, initial_problem(-x, x; split = false), z)
+
+    prob = initial_problem(-x + z, z; split = true)
+    p = ModelingToolkit.setp_oop(prob.iosys, [Initial(x)])(prob.p, [3.0])
+    args = SA[5.0], SA[0.1, 0.2], p, 0.0
+    @test prob.f_cont(args...) ≈ [-5 + 25*3 + 0.1]
+    @test prob.g(args...) ≈ EstimatedOutput(ekf, prob, prob.outputs)(args...) ≈ [25*3 + 0.2]
+end
+
 @testset "linear" begin
     @info "Testing linear"
     include("test_linear.jl")
