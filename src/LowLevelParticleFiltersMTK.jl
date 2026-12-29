@@ -862,7 +862,9 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     Bw = BBw[:, length(inputs)+1:end]
     D = DDw[:, 1:length(inputs)]
     Dw = DDw[:, length(inputs)+1:end]
-    ps = setdiff(parameters(iosys), all_inputs)
+    # If elements of an array are inputs, the array is a parameter of iosys
+    input_arrays = [SymbolicUtils.arguments(v)[1] for v in Symbolics.unwrap.(all_inputs) if _is_array_element(v)]
+    ps = setdiff(parameters(iosys), all_inputs, input_arrays)
     x_sym = unknowns(iosys)
     function really_unwrap(x)
         r = Symbolics.unwrap(x)
@@ -930,6 +932,9 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
             p = Tuple(initsol.ps[p] for p in ps)
         end
         x0 = SVector{nx}(initsol[x_sym])
+        if split # The initial state may be determined by the initialization equations
+            p = ModelingToolkit.setp_oop(iosys, ModelingToolkit.Initial.(x_sym))(p, x0)
+        end
     else
         x0 = SVector{nx}(ModelingToolkit.get_u0(iosys, op))
         if split # The parameter object includes the initial values, which are not set by get_p
@@ -955,7 +960,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     expression=Val{false}
     t = ModelingToolkit.get_iv(iosys)
     # A function (x, u, p, t) that evaluates the matrix M. The parameter object is of type MTKParameters if split = true
-    build(M) = split ? generate_function(iosys, M, (x_sym,), inputs, ps, t; static) : Symbolics.build_function(M, x_sym, inputs, ps, t; force_SA, expression)[1]
+    build(M) = isempty(M) ? Returns(static ? zeros(SMatrix{size(M)...}) : zeros(size(M))) : split ? generate_function(iosys, M, (x_sym,), inputs, ps, t; static) : Symbolics.build_function(M, x_sym, inputs, ps, t; force_SA, expression)[1]
     Afun = build(A)
     Bfun = build(B)
     # Build a function that returns the augmented continuous-time matrix [A B; 0 0]

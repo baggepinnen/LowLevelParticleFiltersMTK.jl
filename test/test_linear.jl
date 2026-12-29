@@ -102,4 +102,11 @@ plot!(fsole.t, reduce(hcat, x)')
             @test kf.R2(args...) ≈ R2 + a^2*R1
         end
     end
+
+    # Elements of an array as inputs, and an initial state that is determined by an initialization equation
+    @variables q(t) (v(t))[1:2]
+    @named arrays = System([D(q) ~ -a*q + v[2] + w, y ~ v[1]*Initial(q)*q], t, [q; collect(v); w; y], [a, Initial(q)]; initialization_eqs = [q ~ 7])
+    (; kf) = KalmanFilter(complete(arrays), [v[1], v[2]], [y]; disturbance_inputs = [w], R1, R2, Ts, parametric..., init = true)
+    @test kf.x ≈ [7]
+    @test kf.C(SA[0.1], SA[3.0, 5.0], kf.p, 0.0) ≈ [3*7;;]
 end
