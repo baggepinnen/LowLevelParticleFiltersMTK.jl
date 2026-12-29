@@ -13,6 +13,7 @@ using LinearAlgebra, Statistics
 using StaticArrays
 using RecipesBase
 using ModelingToolkit: generate_control_function, build_explicit_observed_function, SymbolicUtils, ModelingToolkitBase, MTKTearing
+using ModelingToolkit.ModelingToolkitBase.RuntimeGeneratedFunctions: RuntimeGeneratedFunction, get_expression
 using ModelingToolkit.StructuralTransformations: DefaultReassembleAlgorithm
 import ModelingToolkit: parameters
 import SciMLBase
@@ -104,7 +105,6 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
         reassemble_alg = DefaultReassembleAlgorithm(; inline_linear_sccs, analytical_linear_scc_limit = 1)
         model = mtkcompile(model; inputs, outputs, disturbance_inputs, simplify, split, reassemble_alg, kwargs...)
     end
-    check_initial_values(model, [eq.rhs for eq in equations(model)], "dynamics")
     f, x_sym, ps, iosys = generate_control_function(model, inputs, disturbance_inputs; simplify, split, force_SA, disturbance_argument=false, kwargs...);
     f_aug, _ = generate_control_function(model, inputs, disturbance_inputs; simplify, split, force_SA, disturbance_argument=true, kwargs...);
 
@@ -198,7 +198,10 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
 
     names = SignalNames(x = string.(x_sym), u = string.(inputs), y = string.(outputs), name = "")
 
-    StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g, ps, p, df, dg, d0, Ts, names)
+    prob = StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g, ps, p, df, dg, d0, Ts, names)
+    check_initial_values(f_cont.f, prob, "dynamics")
+    check_initial_values(g.f, prob, "outputs")
+    prob
 end
 
 # Array that the generated code writes to when a linear system of equations is solved. Each filter has its own work arrays, such
@@ -208,20 +211,21 @@ copy_work_arrays(p) = p
 copy_work_arrays(p::Tuple) = map(pi -> pi isa WorkArray ? deepcopy(pi) : pi, p)
 copy_work_arrays(p::ModelingToolkit.MTKParameters) = isempty(p.caches) ? p : ModelingToolkit.MTKParameters(p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, deepcopy(p.caches))
 
-# Initial values are a part of the parameter object if split = true, but are not included in ps
+# Initial values are parameters, but are not included in ps
 function with_initial_parameters(iosys, ps)
-    ModelingToolkit.is_split(iosys) || return ps
     [Symbolics.unwrap.(ps); setdiff(parameters(iosys; initial_parameters = true), parameters(iosys))]
 end
 
-# With split = false, the parameter object contains the inputs, located before the initial values, while the generated functions
-# have separate arguments for the inputs. The initial values would thus be read from the wrong elements of the parameter object
-function check_initial_values(iosys, exprs, name)
-    ModelingToolkit.is_split(iosys) && return
-    definitions = _definitions(iosys)
-    # Each definition is removed when it is visited, since definitions may refer to each other
-    uses_initial = AnySubexpression(e -> _is_initial(e) || haskey(definitions, e) && uses_initial(pop!(definitions, e)))
-    any(uses_initial, exprs) && throw(ArgumentError("The $name depend on the initial value of a variable, `Initial(x)`, which requires that the problem is constructed with `split = true`."))
+# With split = false, the generated functions (x, u, p, t, w) expect the initial values immediately after the values of ps, while
+# the parameter object contains the inputs in between, or no initial values if init = true. The generated code is searched for
+# elements of p after those of ps
+function check_initial_values(f, prob, name)
+    (; p, ps) = prob
+    f isa RuntimeGeneratedFunction && !ModelingToolkit.is_split(prob.iosys) || return
+    prob.nu == prob.nw == 0 && length(p) > length(ps) && return
+    arguments, body = get_expression(f).args
+    reads_initial(e) = e isa Expr && (Meta.isexpr(e, :ref) && e.args[1] === arguments.args[3] && e.args[2] > length(ps) || any(reads_initial, e.args))
+    reads_initial(body) && throw(ArgumentError("The $name depend on the initial value of a variable, `Initial(x)`, which requires `split = true`. If the model is already compiled, `split = true` must also be passed to `mtkcompile`."))
     nothing
 end
 
@@ -233,7 +237,6 @@ struct OutputFunction{F,W} <: Function
 end
 (g::OutputFunction)(x, u, p, t) = g.f(x, u, p, t, g.w0)
 function output_function(iosys, sym, inputs, disturbance_inputs, ps; kwargs...)
-    check_initial_values(iosys, vcat(sym), "outputs")
     f = build_explicit_observed_function(iosys, sym; inputs, disturbance_inputs, ps = with_initial_parameters(iosys, ps), disturbance_argument = true, kwargs...)
     OutputFunction(hasproperty(f, :f_oop) ? f.f_oop : f, zeros(SVector{length(disturbance_inputs)}))
 end
@@ -631,6 +634,7 @@ struct EstimatedOutput{KF, P, G}
     function EstimatedOutput(kf, prob, sym)
         output_type = prob.d0.μ isa StaticArray && sym isa Vector{Num} && use_static_output(length(sym)) ? SVector : Array
         g = output_function(prob.iosys, sym, prob.inputs, prob.disturbance_inputs, prob.ps; output_type)
+        check_initial_values(g.f, prob, "outputs")
         new{typeof(kf), typeof(prob), typeof(g)}(kf, prob, g)
     end
 end
