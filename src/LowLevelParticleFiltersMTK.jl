@@ -199,7 +199,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     names = SignalNames(x = string.(x_sym), u = string.(inputs), y = string.(outputs), name = "")
 
     prob = StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g, ps, p, df, dg, d0, Ts, names)
-    check_initial_values(f_cont.f, prob, "dynamics")
+    check_initial_values(f_cont.fa, prob, "dynamics") # Includes the terms that are zero without disturbances
     check_initial_values(g.f, prob, "outputs")
     prob
 end
@@ -222,7 +222,7 @@ end
 function check_initial_values(f, prob, name)
     (; p, ps) = prob
     f isa RuntimeGeneratedFunction && !ModelingToolkit.is_split(prob.iosys) || return
-    prob.nu == prob.nw == 0 && length(p) > length(ps) && return
+    prob.nu == prob.nw == 0 && !(p isa Tuple && length(p) == length(ps)) && return
     arguments, body = get_expression(f).args
     reads_initial(e) = e isa Expr && (Meta.isexpr(e, :ref) && e.args[1] === arguments.args[3] && e.args[2] > length(ps) || any(reads_initial, e.args))
     reads_initial(body) && throw(ArgumentError("The $name depend on the initial value of a variable, `Initial(x)`, which requires `split = true`. If the model is already compiled, `split = true` must also be passed to `mtkcompile`."))

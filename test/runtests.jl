@@ -239,7 +239,7 @@ end
         @named model = System([D(x) ~ dynamics + v[1] + w, z ~ x^2 * Initial(x), y ~ output + v[2]], t, [x; z; y; w; collect(v)], [Initial(x)])
         StateEstimationProblem(model, [v[1], v[2]], [y]; disturbance_inputs = [w], df, dg, discretization, Ts, split)
     end
-    for args in ((-x, Initial(x)*x), (-x, z), (-x + z, x))
+    for args in ((-x, Initial(x)*x), (-x, z), (-x + z, x), (-x + w*Initial(x), x))
         @test_throws "split = true" initial_problem(args...; split = false)
     end
     @test_throws "split = true" EstimatedOutput(ekf, initial_problem(-x, x; split = false), z)
