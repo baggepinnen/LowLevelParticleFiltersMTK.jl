@@ -141,10 +141,112 @@ end
 
 struct Extraction
     z::Vector{Symbolics.SymbolicT}    # [x; w] for the dynamics, x for the outputs
+    index::Dict{Symbolics.SymbolicT,Int} # The position of each element of z
     depends_on_z::AnySubexpression
     depends_on_signals::AnySubexpression # Inputs and time
     ζ::Definitions{Vector{Num}}       # ζ = L z, defined by the rows of L
     extracted::Dict{Any,Any}          # Results of extract!, since subexpressions may be shared
+end
+
+# ------------------------------------------------------------------------------
+### Array expressions
+# ------------------------------------------------------------------------------
+# An element of an array expression is expressed in the elements of the arguments of the outermost operation only. The arguments remain
+# array expressions, and factors that do not depend on the state are not expanded. In contrast, Symbolics.scalarize expands all
+# subexpressions, and results in expressions whose size increases rapidly with the size of the arrays
+_isarray(a) = SymbolicUtils.symtype(a) <: AbstractArray
+_isreal(a) = eltype(SymbolicUtils.symtype(a)) <: Real
+_has_size(a) = !(SymbolicUtils.shape(a) isa SymbolicUtils.Unknown)
+_product(factors) = length(factors) == 1 ? factors[1] : unwrap(prod(Symbolics.wrap, factors))
+_add(terms) = isempty(terms) ? Symbolics.COMMON_ZERO : SymbolicUtils.add_worker(SymbolicUtils.SymReal, terms)
+_element(a, i, j) = ndims(a) == 1 ? a[i] : a[i, j]
+
+# Whether expand_element supports the operation of an array expression
+const ELEMENTWISE = Any[+, -, *, /, broadcast, adjoint, transpose, getindex, ifelse, SymbolicUtils.array_literal, SymbolicUtils.ArrayOp{SymbolicUtils.SymReal}, SymbolicUtils.ArrayMaker{SymbolicUtils.SymReal}]
+function _is_elementwise(e)
+    e = SymbolicUtils.unwrap_const(e)
+    e isa AbstractArray && return true
+    SymbolicUtils.iscall(e) && _has_size(e) || return false
+    op = SymbolicUtils.operation(e)
+    op === (/) && return !_isarray(SymbolicUtils.arguments(e)[2])
+    op isa Union{SymbolicUtils.Mapper,SymbolicUtils.Mapreducer} || any(o -> o === op, ELEMENTWISE)
+end
+
+"""
+    expand_element(e, depends_on_z)
+
+Express a scalar `e` that is an element of an array expression, or a sum or a product of arrays, in the elements of the arguments of the outermost array operation. Returns `nothing` for all other expressions, such as elements of an array returned by a registered function.
+"""
+expand_element(e, depends_on_z) = expand_call(SymbolicUtils.operation(e), SymbolicUtils.arguments(e), depends_on_z)
+expand_call(op, args, depends_on_z) = nothing
+function expand_call(::typeof(getindex), args, depends_on_z)
+    inds = map(SymbolicUtils.unwrap_const, args[2:end])
+    _is_elementwise(args[1]) && all(i -> i isa Integer, inds) || return nothing
+    _expand_element(args[1], CartesianIndices(size(args[1]))[inds...], depends_on_z)
+end
+expand_call(::typeof(*), args, depends_on_z) = any(_isarray, args) && all(_has_size, args) ? _expand_product(args, (), depends_on_z) : nothing
+function expand_call(::typeof(dot), args, depends_on_z)
+    all(a -> _isarray(a) && _isreal(a) && _has_size(a), args) && count(depends_on_z, args) == 1 || return nothing # A nonlinear function otherwise
+    _add([args[1][i] * args[2][i] for i in CartesianIndices(size(args[1]))])
+end
+function expand_call(::typeof(norm), args, depends_on_z)
+    length(args) == 1 && _has_size(args[1]) || return nothing
+    unwrap(sqrt(Symbolics.wrap(_add([abs2(args[1][i]) for i in CartesianIndices(size(args[1]))]))))
+end
+function expand_call(op::SymbolicUtils.Mapreducer, args, depends_on_z)
+    length(args) == 1 && op.init === nothing && _has_size(args[1]) || return nothing
+    terms = [unwrap(op.f(Symbolics.wrap(args[1][i]))) for i in CartesianIndices(size(args[1]))]
+    op.reduce in (+, Base.add_sum) ? _add(terms) : unwrap(reduce(op.reduce, Symbolics.wrap.(terms)))
+end
+
+function _expand_element(a, I, depends_on_z)
+    value = SymbolicUtils.unwrap_const(a)
+    value isa AbstractArray && return unwrap(value[I])
+    op, args = SymbolicUtils.operation(a), SymbolicUtils.arguments(a)
+    if op === (+)
+        _add([b[I] for b in args])
+    elseif op === (*)
+        _expand_product(args, Tuple(I), depends_on_z)
+    elseif op === (-) || op === ifelse || op === (/)
+        unwrap(op((Symbolics.wrap(_isarray(b) ? b[I] : b) for b in args)...))
+    elseif op === adjoint || op === transpose
+        element = _element(args[1], I[2], I[1])
+        op === adjoint && !_isreal(args[1]) ? unwrap(conj(Symbolics.wrap(element))) : element
+    elseif op === broadcast
+        elements = map(args[2:end]) do b # Dimensions of size 1 are extended
+            _isarray(b) ? b[(size(b, k) == 1 ? 1 : I[k] for k in 1:ndims(b))...] : b
+        end
+        unwrap(SymbolicUtils.unwrap_const(args[1])(map(Symbolics.wrap ∘ SymbolicUtils.unwrap_const, elements)...))
+    elseif op === getindex # A part of an array
+        remaining = Iterators.Stateful(Tuple(I))
+        args[1][map(args[2:end]) do k
+            k = SymbolicUtils.unwrap_const(k)
+            k isa Integer ? k : k isa Colon ? popfirst!(remaining) : k[popfirst!(remaining)]
+        end...]
+    elseif op === SymbolicUtils.array_literal
+        args[1 + LinearIndices(size(a))[I]]
+    else
+        Symbolics.scalarize(a, Val(true))[I]
+    end
+end
+
+# The element with indices I of a product of scalars and arrays
+function _expand_product(args, I, depends_on_z)
+    scalars, arrays = filter(!_isarray, args), filter(_isarray, args)
+    if length(arrays) == 1
+        element = arrays[1][I...]
+    else
+        i, j = (I..., 1, 1)
+        k = something(findfirst(depends_on_z, arrays), length(arrays))
+        k = clamp(k - 1, 1, length(arrays) - 1) # The leading factors that do not depend on the state form one matrix
+        A, B = _product(arrays[1:k]), _product(arrays[k+1:end])
+        element = if _isarray(A) && _isarray(B)
+            _add([_element(A, i, l) * _element(B, l, j) for l in 1:(ndims(A) == 1 ? 1 : size(A, 2))])
+        else # The product of a row and a column is a scalar
+            (_isarray(A) ? _element(A, i, j) : A) * (_isarray(B) ? _element(B, i, j) : B)
+        end
+    end
+    isempty(scalars) ? element : _product([scalars; element])
 end
 
 """
@@ -154,11 +256,16 @@ Decompose `e = row'z + offset + nonlinear`, where `offset` does not depend on `z
 """
 function extract!(s::Extraction, e, excluded = s.depends_on_signals, functions = nothing)
     e = unwrap(e)
-    get!(() -> _extract!(s, e, excluded, functions), s.extracted, (e, functions === nothing))
+    get!(() -> _extract!(s, e, excluded, functions), s.extracted, (e, functions === nothing, excluded))
 end
 function _extract!(s, e, excluded, functions)
     row = zeros(Num, length(s.z))
     s.depends_on_z(e) || return row, Num(e), Num(0)
+    k = get(s.index, e, 0)
+    if k > 0
+        row[k] = 1
+        return row, Num(0), Num(0)
+    end
     if _is_solution_element(e)
         solution, i = SymbolicUtils.arguments(e)
         args = SymbolicUtils.arguments(solution)
@@ -175,30 +282,78 @@ function _extract!(s, e, excluded, functions)
         return row, Num(0), functions === nothing ? term : variable!(functions, term)
     end
     T = SymbolicUtils.symtype(e)
-    T <: Number || unsupported("The model contains a function of $(T <: AbstractArray ? "an array" : "a value of type $T") that depends on the state: $e.")
-    affine = _affine_form([e], s.z, s.depends_on_z, excluded)
-    affine === nothing || return vec(affine[1]), affine[2][1], Num(0)
+    T <: Number || unsupported("The function $(SymbolicUtils.operation(e)) returns a value of type $T that depends on the state, while only numbers and arrays are supported. Register the function that uses this value as a function of numbers and arrays instead, or provide the directions `V` that enter nonlinearly, see the documentation of `get_filter`.")
+    expanded = expand_element(e, s.depends_on_z)
+    expanded === nothing || return extract!(s, expanded, excluded, functions)
     op, args = SymbolicUtils.operation(e), SymbolicUtils.arguments(e)
-    op === (+) && return reduce((a, b) -> a .+ b, [extract!(s, a, excluded, functions) for a in args])
+    op === (+) && return _sum_parts([extract!(s, a, excluded, functions) for a in args])
     k = findall(s.depends_on_z, args)
     if length(k) == 1 && (op === (*) || op === (/) && k == [1])
         factor = op((i == k[1] ? 1 : Num(a) for (i, a) in enumerate(args))...)
-        excluded(factor) || return map(a -> factor .* a, extract!(s, args[k[1]], excluded, functions))
+        excluded(factor) || return _scale_parts(factor, extract!(s, args[k[1]], excluded, functions))
+    elseif op === ifelse && !(1 in k) && !excluded(args[1])
+        a, b = (extract!(s, a, excluded) for a in args[2:3])
+        if _is_zero(a[3]) && _is_zero(b[3]) # Affine for both values of the condition
+            select(a, b) = isequal(a, b) ? a : ifelse(Symbolics.wrap(args[1]), a, b)
+            return select.(a[1], b[1]), select(a[2], b[2]), Num(0)
+        end
     end
-    term = Num(SymbolicUtils.maketerm(typeof(e), op, [s.depends_on_z(a) ? unwrap(replace_affine!(s, a)) : a for a in args], nothing))
+    term = Num(replace_arguments!(s, e))
     row, Num(0), functions === nothing ? term : variable!(functions, term)
 end
 
-# Replace the affine part of the argument of a nonlinear function by a variable ζ
+function _sum_parts(parts)
+    add(terms) = (terms = filter(!_is_zero, terms); isempty(terms) ? Num(0) : Num(SymbolicUtils.add_worker(SymbolicUtils.SymReal, unwrap.(terms))))
+    [add([part[1][k] for part in parts]) for k in eachindex(parts[1][1])], add([part[2] for part in parts]), add([part[3] for part in parts])
+end
+_scale(factor, a) = _is_zero(a) ? a : factor * a
+_scale_parts(factor, (row, offset, nonlinear)) = _scale.(factor, row), _scale(factor, offset), _scale(factor, nonlinear)
+
+# Replace the affine part of the argument of a nonlinear function by a variable ζ. The elements of an array are replaced one by one,
+# while a function that returns an array is retained as a function of the replaced arguments
 function replace_affine!(s::Extraction, e)
+    e = unwrap(e)
+    if SymbolicUtils.symtype(e) <: AbstractArray
+        s.depends_on_z(e) || return e
+        s.depends_on_z.predicate(e) || !_is_elementwise(e) && return replace_arguments!(s, e)
+        return SymbolicUtils.Const{SymbolicUtils.SymReal}([unwrap(replace_affine!(s, e[i])) for i in CartesianIndices(size(e))])
+    end
     row, offset, nonlinear = extract!(s, e)
     all(_is_zero, row) ? offset + nonlinear : offset + nonlinear + variable!(s.ζ, row)
+end
+function replace_arguments!(s, e)
+    args = [s.depends_on_z(a) ? unwrap(replace_affine!(s, a)) : a for a in SymbolicUtils.arguments(e)]
+    SymbolicUtils.maketerm(typeof(e), SymbolicUtils.operation(e), args, nothing; type = SymbolicUtils.symtype(e))
 end
 
 _contains_operation(f, exprs) = any(AnySubexpression(e -> SymbolicUtils.iscall(e) && f(SymbolicUtils.operation(e))), exprs)
 
-# Compile a function (args..., u, p, t) that evaluates the array ex of expressions
+# Function (args..., u, p, t) that returns a matrix, the nonzero elements of which are computed by several functions
+struct AssembledMatrix <: Function
+    parts::Vector{Any} # indices => function
+    size::Tuple{Int,Int}
+end
+function (f::AssembledMatrix)(args...)
+    values = [part(args...) for (_, part) in f.parts]
+    out = zeros(float(mapreduce(eltype, promote_type, values; init = Bool)), f.size)
+    for ((inds, _), v) in zip(f.parts, values)
+        out[inds] = v
+    end
+    out
+end
+
+# Compile a function (args..., u, p, t) that evaluates the array ex of expressions. The compilation time of a function that creates an
+# array increases rapidly with the size of the array, the elements of a large matrix are therefore divided between several functions
+const MAX_ELEMENTS = 200
 function generate_function(iosys, ex, args, u, ps, t; static)
+    static || ex isa AbstractVector || length(ex) <= MAX_ELEMENTS || return _generate_matrix(iosys, ex, args, u, ps, t)
+    _generate_function(iosys, ex, args, u, ps, t; static)
+end
+function _generate_matrix(iosys, ex, args, u, ps, t)
+    inds = findall(!_is_zero, vec(ex))
+    AssembledMatrix([i => _generate_function(iosys, vec(ex)[i], args, u, ps, t; static = false) for i in Iterators.partition(inds, MAX_ELEMENTS)], size(ex))
+end
+function _generate_function(iosys, ex, args, u, ps, t; static)
     similarto = static ? SArray : Array
     ModelingToolkit.is_split(iosys) || return Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto, cse = true)[1]
     # The parameter object is of type MTKParameters, which consists of one buffer for each kind of parameter
@@ -212,7 +367,7 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_depend
     # Initial values are a part of the parameter object only if split = true
     is_split = ModelingToolkit.is_split(iosys)
     _contains_operation(op -> op isa SymbolicUtils.Operator && !(is_split && op isa ModelingToolkit.Initial), exprs) && unsupported("The model contains derivatives that have not been eliminated.")
-    s = Extraction(z, depends_on(z), depends_on([u; t]), Definitions{Vector{Num}}(), Dict())
+    s = Extraction(z, Dict(zi => i for (i, zi) in enumerate(z)), depends_on(z), depends_on([u; t]), Definitions{Vector{Num}}(), Dict())
     functions = Definitions{Num}()
     parts = [extract!(s, e, input_dependent ? Returns(false) : s.depends_on_signals, functions) for e in exprs]
     M = Num[part[1][j] for part in parts, j in eachindex(z)]
@@ -359,9 +514,25 @@ _default_weights(n) = n <= 3 ? MerweParams(α = 1.0, β = 0.0, κ = 3.0 - n) : T
 _columns(M::StaticMatrix, ::Val{first}, ::Val{n}) where {first,n} = M[:, StaticArrays.SUnitRange{first,n}()]
 _columns(M, ::Val{first}, ::Val{n}) where {first,n} = M[:, first:first+n-1]
 
-function _measurement_model(prob, model, p)
+# The structure of the outputs, or nothing if it cannot be determined
+function output_model(prob)
+    static = mean(prob.d0) isa StaticVector
+    y = check_outputs(prob)
+    @lock prob.structure.lock get!(prob.structure.models, (:output_model, static)) do
+        x, u = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs))
+        try
+            PartiallyLinearFunction(y, x, u, prob.ps, unwrap(ModelingToolkit.get_iv(prob.iosys)); prob.iosys, static)
+        catch e
+            e isa UnsupportedModelError || rethrow()
+            nothing
+        end
+    end
+end
+
+function _measurement_model(prob, f, p)
     (; nx, nu, ny) = prob
-    f = model.outputs
+    # All directions of the state space are used if the structure is unknown
+    f === nothing && return LowLevelParticleFilters.DirectionalMeasurementModel(prob.g, prob.dg.Σ; ny, V = one(prob.d0.Σ), weight_params = _default_weights(nx))
     u0 = zeros(SVector{nu})
     if f.D !== nothing
         D = nu == 0 ? 0 : f.D(u0, p, 0.0)
@@ -381,31 +552,35 @@ Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that u
 - By default, the discretized dynamics `prob.f` are used, i.e., the same dynamics as for the other filters. The number of directions is that of the continuous-time dynamics, and the directions are computed for the center of the sample interval, which is an approximation intended for accurate discretization methods, such as `SeeToDee.Rk4`. The neglected part of the nonlinearity in general decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics, and is taken into account by linearization, using the Jacobian of the dynamics.
 - `discretization`: An integrator for partially linear dynamics that preserves the number of nonlinear directions, `SeeToDee.StrangSplitting` or `SeeToDee.ExponentialEuler`. This makes the propagation consistent with the discretized dynamics, and no Jacobian is computed. In general, any function `discretization(φ, A, B, V, Ts; c, Bw, W)` that returns dynamics that can be passed to `DirectionalMUKF` without the argument `V`.
 - `input_dependent_A`: Include products of state variables and functions of inputs or time in the linear part. This may reduce the number of sigma points, but the matrix exponential is computed in each time step. Only used together with `discretization`.
-- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones if the default discretization is used, e.g., computed by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
+- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones if the default discretization is used. The structure of the dynamics is not determined in this case, and the filter can be used also if it cannot be determined. The matrix is computed, e.g., by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
 
 The matrices of the linear part, and the directions, are computed from the parameters `p` when the filter is created. To change the parameters, create a new filter, e.g., `get_filter(remake(prob; p), DirectionalMUKF; ...)`. The symbolic analysis is performed only once for each problem.
 
 # Other options
-Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`. Otherwise, a `DirectionalMeasurementModel` is used. The default `weight_params` of the unscented transform represent the second and fourth moments of a Gaussian distribution along the axes in which the sigma points are placed if the number of directions is at most three, and are otherwise equal. `kwargs` are passed to the filter constructor.
+Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`. Otherwise, a `DirectionalMeasurementModel` is used, with sigma points in all directions if `V` is provided and the structure of the outputs cannot be determined. The default `weight_params` of the unscented transform represent the second and fourth moments of a Gaussian distribution along the axes in which the sigma points are placed if the number of directions is at most three, and are otherwise equal. `kwargs` are passed to the filter constructor.
 """
 function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
     input_dependent_A && discretization === nothing && throw(ArgumentError("input_dependent_A requires the argument discretization."))
     V === nothing || discretization === nothing || throw(ArgumentError("The argument V must be omitted if discretization is provided, since the directions are computed by the integrator."))
     (; nx, nu, nw, Ts) = prob
+    if V !== nothing # The structure of the dynamics is not required
+        prob.na == 0 || unsupported("The model contains $(prob.na) algebraic equation(s).")
+        measurement_model = get(() -> _measurement_model(prob, output_model(prob), p), kwargs, :measurement_model)
+        return DirectionalMUKF{false,true}(; dynamics = prob.f, V, R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p),
+            names = SignalNames(prob.names, "DirectionalMUKF"), weight_params = _default_weights(size(V, 2)), kwargs..., measurement_model)
+    end
     model = partially_linear_model(prob; input_dependent_A)
     f = model.dynamics
     u0 = zeros(SVector{nu})
     xcols(M) = _columns(M, Val(1), Val(nx))
     wcols(M) = _columns(M, Val(nx + 1), Val(nw))
     Vc, T = _independent_directions(f.L(u0, p, 0.0))
-    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p), names = SignalNames(prob.names, "DirectionalMUKF"))
+    common = (; measurement_model = _measurement_model(prob, model.outputs, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p), names = SignalNames(prob.names, "DirectionalMUKF"))
     if discretization === nothing
-        if V === nothing
-            # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
-            # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
-            M = f.M(u0, p, 0.0)
-            V = Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
-        end
+        # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
+        # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
+        M = f.M(u0, p, 0.0)
+        V = Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
         return DirectionalMUKF{false,true}(; dynamics = prob.f, V, weight_params = _default_weights(size(V, 2)), common..., kwargs...)
     end
     if input_dependent_A

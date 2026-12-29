@@ -490,6 +490,71 @@ evaluate(c::Curve, x) = c.a*x^3
     end
 end
 
+rotation(q) = [cos(q[1]) -sin(q[1]) 0; sin(q[1]) cos(q[1]) 0; 0 0 1 + q[2]]
+@register_array_symbolic rotation(q::AbstractVector) begin
+    size = (3, 3)
+    eltype = Real
+end
+@testset "array expressions" begin
+    @parameters A[1:3, 1:3]=[-1.0 0.2 0.0; 0.0 -1.0 0.3; 0.1 0.0 -1.0] c[1:3]=[1.0, 2.0, 3.0] k=2.0 i::Int=2
+    @variables r(t)[1:3]=0.1ones(3) h(t)=0.1 u(t)=0 w(t) y(t)
+    # n is the number of directions, by default that of a model without array expressions, i.e., the rank of the variation of the Jacobian
+    function check(f; n = nothing, split = true, kwargs...)
+        eqs = [[D(r[j]) ~ f[j] - k*r[j] + (j == 1)*(u + w) for j in 1:3]; D(h) ~ -h; y ~ r[1] + f[1]]
+        @named arr = System(eqs, t, [r, h, u, w, y], [A, c, k, i])
+        s = complete(arr)
+        prob = problem(arr, [s.u], [s.y], [s.w]; split, kwargs...)
+        check_structure(prob)
+        J = [ForwardDiff.jacobian(z -> prob.f_cont(z[1:4], [0.3], prob.p, 0.0, z[5:5]), randn(5)) for _ in 1:20]
+        @test nonlinear_dimensions(prob).dynamics == something(n, rank(reduce(vcat, [Ji - J[1] for Ji in J]); atol = 1e-9))
+        prob
+    end
+    foreach(check, [A*r, dot(r, A*c)*r, (A^2)*r, [(k*(A[1:2, :]*r)/2)[j] for j in (1, 2, 1)], transpose(A)*(c .* r) .+ 1, A[:, 1:2]*tanh.(A[1:2, :]*r), A*[sin(h), r[2], 0.1r[1]],
+        [norm(r), norm(r[1:2]), sum(abs2, A*r)], [sum(r), dot(c, r), dot(r, A*r)], cross(r, A*r), [ifelse(k > 1, (A*r)[1], 0.0), 0.1r[1], h*r[2]]])
+    check(rotation([r[1], r[2]])*[0, 0, h]; n = 3)         # Function that returns an array, elements that are not used are included
+    check([norm2(A*r), 0.1r[2], sin(r[i])]; n = 3)    # Index that is a parameter
+    check(A*r + rotation([r[1], r[2]])*c; n = 2, static = false)
+    check([((r*c')/A)[2, 1], ((r*c')/A)[1, 2], 0.1r[1]]; n = 3) # Right division is a nonlinear function of all elements
+    # The analysis of the branches of ifelse does not affect the argument of sin
+    prob = check([ifelse(k > 0, u*r[2], r[2]), sin(u*r[2]), 0.1r[1]]; n = 1)
+    @test nonlinear_dimensions(prob; input_dependent_A = true).dynamics == 1
+    # A matrix the elements of which are divided between several functions
+    n = LowLevelParticleFiltersMTK.MAX_ELEMENTS ÷ 10
+    @variables q(t)[1:n]=0.1ones(n)
+    F = k*sin.(q) - q
+    @named large = System([[D(q[j]) ~ F[j] + (j == 1)*(u + w) for j in 1:n]; y ~ sum(q)], t, [q, u, w, y], [k])
+    s = complete(large)
+    probl = problem(large, [s.u], [s.y], [s.w]; static = false)
+    check_structure(probl)
+    @test partially_linear_model(probl).dynamics.M isa LowLevelParticleFiltersMTK.AssembledMatrix
+end
+
+struct Boxed
+    value
+end
+boxed(x) = Boxed(x)
+unboxed(b::Boxed) = tanh(b.value)
+@register_symbolic boxed(x)::Boxed
+@register_symbolic unboxed(b::Boxed)
+@testset "provided directions for a model with unsupported structure" begin
+    @variables x1(t)=0 x2(t)=0 u(t)=0 w(t) y(t)
+    models = map((identity, z -> unboxed(boxed(z)))) do g
+        @named model = System([D(x1) ~ -unboxed(boxed(x1)) + u + w, D(x2) ~ x1 - x2, y ~ g(x2)], t, [x1, x2, u, w, y], [])
+        s = complete(model)
+        problem(model, [s.u], [s.y], [s.w])
+    end
+    V = SA[1.0; 0.0; 0.0;;]
+    for (prob, model) in zip(models, (LinearMeasurementModel, DirectionalMeasurementModel))
+        err = try get_filter(prob, DirectionalMUKF) catch e; e end
+        @test err isa UnsupportedModelError
+        @test occursin("boxed", sprint(showerror, err)) && length(sprint(showerror, err)) < 600
+        kf, ukf = get_filter(prob, DirectionalMUKF; V), get_filter(prob, UnscentedKalmanFilter)
+        @test kf.measurement_model isa model
+        _, _, y = simulate(ukf, inputs)
+        @test forward_trajectory(kf, inputs, y).ll ≈ forward_trajectory(ukf, inputs, y).ll rtol = 1e-2
+    end
+end
+
 @testset "unsupported models" begin
     @component function Algebraic(; name)
         vars = @variables x(t)=1 z(t) u(t)=0 w(t) y(t)
@@ -504,14 +569,6 @@ end
     fresh = problem(masses, [sys.u], [sys.y], [sys.w])
     @test_throws UnsupportedModelError partially_linear_model(remake(fresh; p = (; k = 1.0)))
     @test nonlinear_dimensions(fresh).dynamics == 2
-    # Elements of the state with an index that is a parameter, and functions of complete arrays
-    @parameters i::Int=2
-    @variables (r(t))[1:2]=ones(2) u(t)=0 w(t) y(t)
-    for f in (sin(r[i]) + cos(r[3-i]), norm2(r))
-        @named arr = System([D(r[1]) ~ f + w, D(r[2]) ~ u - r[2], y ~ r[1]], t, [collect(r); u; w; y], [i])
-        s = complete(arr)
-        @test_throws "function of an array" partially_linear_model(problem(arr, [s.u], [s.y], [s.w]))
-    end
     # Disturbance input in the output
     @component function Feedthrough(; name)
         vars = @variables x(t)=1 u(t)=0 w(t) y(t)
