@@ -196,8 +196,7 @@ function generate_function(iosys, ex, args, u, ps, t; static)
     similarto = static ? SArray : Array
     ModelingToolkit.is_split(iosys) || return Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto, cse = true)[1]
     # The parameter object is of type MTKParameters, which consists of one buffer for each kind of parameter
-    initial_parameters = setdiff(parameters(iosys; initial_parameters = true), parameters(iosys))
-    buffers = ModelingToolkitBase.reorder_parameters(iosys, Symbolics.SymbolicT[unwrap.(ps); initial_parameters])
+    buffers = ModelingToolkitBase.reorder_parameters(iosys, with_initial_parameters(iosys, ps))
     p_start = length(args) + 2
     f, _ = ModelingToolkitBase.build_function_wrapper(iosys, unwrap.(ex), map(a -> unwrap.(a), args)..., u, buffers..., t; p_start, p_end = p_start + length(buffers) - 1, output_type = similarto)
     ModelingToolkitBase.eval_or_rgf(f)

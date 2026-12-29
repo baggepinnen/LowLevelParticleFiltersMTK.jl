@@ -116,9 +116,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     f_cont = FCont(f[1].f_oop, f_aug[1].f_oop)
 
 
-    # Initial values are a part of the parameter object if split = true, but are not included in ps
-    ps_output = ModelingToolkit.is_split(iosys) ? parameters(iosys; initial_parameters = true) : ps
-    g = output_function(iosys, outputs, inputs, disturbance_inputs; ps = ps_output, checkbounds=true)
+    g = output_function(iosys, outputs, inputs, disturbance_inputs; ps = with_initial_parameters(iosys, ps), checkbounds=true)
 
     # Handle initial distribution
     pmap = merge(Dict(disturbance_inputs .=> 0.0), Dict(pmap)) # Make sure disturbance inputs are initialized to zero if they are not explicitly provided in pmap
@@ -204,6 +202,12 @@ const WorkArray = ModelingToolkitBase.DiffCacheAllocatorAPIWrapper
 copy_work_arrays(p) = p
 copy_work_arrays(p::Tuple) = map(pi -> pi isa WorkArray ? deepcopy(pi) : pi, p)
 copy_work_arrays(p::ModelingToolkit.MTKParameters) = isempty(p.caches) ? p : ModelingToolkit.MTKParameters(p.tunable, p.initials, p.discrete, p.constant, p.nonnumeric, deepcopy(p.caches))
+
+# Initial values are a part of the parameter object if split = true, but are not included in ps
+function with_initial_parameters(iosys, ps)
+    ModelingToolkit.is_split(iosys) || return ps
+    [Symbolics.unwrap.(ps); setdiff(parameters(iosys; initial_parameters = true), parameters(iosys))]
+end
 
 # Output function (x, u, p, t) for which the disturbance inputs are zero. The disturbance inputs may occur in the generated code
 # also if the outputs do not depend on them, since the numeric type of the work arrays is determined from all inputs
