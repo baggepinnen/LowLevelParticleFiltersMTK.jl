@@ -474,29 +474,69 @@ function _set_parameters(s::ParameterSetter{nothing, <:AbstractVector}, θ)
 end
 
 
+# Covariance of the contribution of the disturbance inputs to the state at the end of a sample interval. The types of the fields are
+# concrete, which is required for evaluation without memory allocations
+struct DisturbanceCovariance{F,RT,WT} <: Function
+    f::F
+    Rw::RT
+    w0::WT
+end
+function (R1::DisturbanceCovariance)(x, u, p, t)
+    Bw = ForwardDiff.jacobian(w -> R1.f(promote_type(eltype(w), eltype(x)).(x), u, p, t, w), R1.w0)
+    Bw * R1.Rw * Bw'
+end
+
+# Whether the disturbance inputs contribute to the state at the end of a sample interval with a gain that depends on parameters only. This
+# is the case if the disturbance inputs, and all state variables that they affect directly or through other state variables, enter the
+# differential equations linearly with coefficients that depend on parameters only
+function has_constant_noise_gain(prob)
+    @lock prob.structure.lock get!(prob.structure.models, :constant_noise_gain) do
+        prob.na == 0 || return false
+        x, u, w = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs))
+        equations = Dict{Any,Any}(unwrap(only(SymbolicUtils.arguments(unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(prob.iosys))
+        all(xi -> haskey(equations, xi), x) || return false
+        affected, unaffected = w, x
+        while true
+            is_affected = depends_on(affected)
+            new = filter(xi -> is_affected(equations[xi]), unaffected)
+            isempty(new) && break
+            affected, unaffected = [affected; new], filter(xi -> !is_affected(equations[xi]), unaffected)
+        end
+        rhs = [equations[xi] for xi in affected[length(w)+1:end]]
+        signals = [x; u; unwrap(ModelingToolkit.get_iv(prob.iosys))]
+        isempty(rhs) || _affine_form(rhs, affected, depends_on(affected), depends_on(signals)) !== nothing
+    end
+end
+
+function warn_algebraic_equations(prob, name)
+    prob.na == 0 && return
+    @warn "The model contains $(prob.na) algebraic equation(s), and the $name treats the algebraic variables $(join(prob.state[prob.a_inds], ", ")) as independent state variables. In general, the estimates do not satisfy the algebraic equations and may be incorrect. Use a DAEUnscentedKalmanFilter, or solve the algebraic equations inside the model, e.g., by a function registered using `@register_symbolic`." maxlog = 1 _id = Symbol(name, :_algebraic_equations)
+end
+
 """
-    get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1=true, kwargs)
+    get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1 = nothing, kwargs)
     get_filter(prob::StateEstimationProblem, ::Type{UnscentedKalmanFilter}; p = prob.p, kwargs)
 
 Instantiate a filter from a state-estimation problem. `kwargs` are sent to the filter constructor.
 
-The parameter object `p` is stored in the filter and defaults to `prob.p`. For the `ExtendedKalmanFilter` with `constant_R1=true`, `p` is also used to compute the constant `R1`. The keyword `p` does not affect the initial-state distribution `prob.d0`, from which the filter takes the numeric type of its internal state. If `p` contains, e.g., `ForwardDiff.Dual` numbers, use `get_filter(remake(prob; p), ...)` instead, see [`remake`](@ref).
+The parameter object `p` is stored in the filter and defaults to `prob.p`. If `R1` of the `ExtendedKalmanFilter` is constant, `p` is also used to compute it. The keyword `p` does not affect the initial-state distribution `prob.d0`, from which the filter takes the numeric type of its internal state. If `p` contains, e.g., `ForwardDiff.Dual` numbers, use `get_filter(remake(prob; p), ...)` instead, see [`remake`](@ref).
 
-If `constant_R1=true`, the dynamics noise covariance matrix `R1` is assumed to be constant and is computed as ``R_1 = B_w Σ_w B_w^T`` with ``B_w = ∂f/∂w`` evaluated at the mean of `prob.d0` and `u = 0`, where ``Σ_w`` is the covariance of `prob.df`. Otherwise, `R1` is computed at each time step through repeated linearization w.r.t. the disturbance inputs `w`.
+The dynamics noise covariance matrix of the `ExtendedKalmanFilter` is ``R_1 = B_w Σ_w B_w^T``, where ``B_w = ∂f/∂w`` is the Jacobian of the discretized dynamics with respect to the disturbance inputs `w`, and ``Σ_w`` is the covariance of `prob.df`. The argument `constant_R1` determines when `R1` is computed:
+- `nothing` (default): Once if the equations of the model imply that ``B_w`` depends on parameters only, otherwise in each time step.
+- `true`: Once, at the mean of `prob.d0` and `u = 0`. This reduces the time per step, but is an approximation if ``B_w`` depends on the state, the input or time. ``B_w`` includes the propagation of the disturbance through the dynamics during the sample interval, and is therefore not constant for most nonlinear models, even if the disturbance is added to a derivative.
+- `false`: In each time step.
+The field `R1` of the filter is a matrix if it is computed once, otherwise a function `R1(x, u, p, t)`. Functions that require a matrix, such as `autotune_covariances`, require `constant_R1 = true`.
 
-The `UnscentedKalmanFilter` propagates the disturbance inputs through the dynamics using augmented sigma points, its `R1` is the covariance of `prob.df`, of size `nw × nw`.
+The `UnscentedKalmanFilter` propagates the disturbance inputs through the dynamics using augmented sigma points, its `R1` is the covariance of `prob.df`, of size `nw × nw`. Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`, unless options of the unscented measurement update (`innovation`, `mean`, `cov` or `cross_cov`) are provided.
+
+Use the `DAEUnscentedKalmanFilter` for models with algebraic equations. See [Dynamics noise](@ref) for the relation between `prob.df` and the noise of the state for each filter.
 """
-function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1=true, kwargs...)
+function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; p = prob.p, constant_R1 = nothing, kwargs...)
     check_outputs(prob)
-    R1mat = prob.df.Σ
-    w0 = SVector(zeros(prob.nw)...) # type instability here
-    R1 = function (x,u,p,t)
-        Bw = ForwardDiff.jacobian(w->prob.f(promote_type(eltype(w), eltype(x)).(x), u, p, t, w), w0)
-        Bw * R1mat * Bw'
-    end
-    if constant_R1
-        R1c = R1(mean(prob.d0), zeros(prob.nu), p, 0.0)
-        R1 = R1c
+    warn_algebraic_equations(prob, "ExtendedKalmanFilter")
+    R1 = DisturbanceCovariance(prob.f, prob.df.Σ, zeros(SVector{prob.nw}))
+    if constant_R1 === nothing ? has_constant_noise_gain(prob) : constant_R1
+        R1 = R1(mean(prob.d0), zeros(prob.nu), p, 0.0)
     end
     ExtendedKalmanFilter(prob.f, prob.g, R1, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "EKF"), kwargs...)
 end
