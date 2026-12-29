@@ -879,9 +879,9 @@ end
 ## Linear systems
 # ==============================================================================
 """
-    kf, x_sym, ps, iosys, mats, prob = KalmanFilter(model::System, inputs, outputs; disturbance_inputs, Ts, R1, R2, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=true, discretize = true, parametricA = false, parametricB = false, parametricC = false, parametricD = false, parametricR1 = false, parametricR2 = false, kwargs...)
+    kf, x_sym, ps, iosys, mats, prob = KalmanFilter(model::System, inputs, outputs; disturbance_inputs, Ts, R1, R2, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=true, discretize = true, tuplify = true, parametricA = false, parametricB = false, parametricC = false, parametricD = false, parametricR1 = false, parametricR2 = false, warn_initialize_determined = true, kwargs...)
 
-Construct a Kalman filter for a linear MTK ODESystem. No check is performed to verify that the system is truly linear. If it is nonlinear, the matrices of the filter are those of the linearization, without the constant terms, and a warning is printed if a matrix that depends on the state is evaluated at the initial state.
+Construct a Kalman filter for a linear MTK ODESystem. No check is performed to verify that the system is truly linear. The matrices are the Jacobians of the equations. For a nonlinear system, the constant terms of the linearization are not included, and a warning is printed if a matrix that depends on the state is evaluated at the initial state, see below.
 
 # Discretization
 Each matrix is a function of `(x,u,p,t)` if the corresponding argument `parametricA`, `parametricB`, ... is `true`. Otherwise, it is a constant matrix, evaluated at the values in `x0map` and `pmap`. A matrix that depends on the inputs or time must be a function. *Constant matrices `A` and `B` are always those of the continuous-time system*, also if `discretize = true`. They are stored for use in user code, e.g., for discretization with a different sample interval in each time step. The matrices of the filter are
@@ -899,7 +899,7 @@ The filter can be used without further processing only if both `A` and `B` are d
 The covariance matrix of the dynamics noise is ``B_w R_1 B_w^T``, where ``B_w`` is the input matrix of the disturbance inputs in continuous time, for all values of `discretize`. This differs from [`get_filter`](@ref) for the `ExtendedKalmanFilter`, the `UnscentedKalmanFilter` and the `DirectionalMUKF`, where the disturbance inputs act on the discretized dynamics.
 
 ## Returns:
-- `kf`: A Kalman filter, see "Discretization" above for the contents of the fields `A` and `B`.
+- `kf`: A Kalman filter. Each of the fields `A,B,C,D,R1,R2` is a function of `(x,u,p,t)` if the corresponding `parametric` argument is `true`, otherwise it is a constant matrix. See "Discretization" above for the contents of `A` and `B`.
 - `x_sym`: The symbolic state variables of the system.
 - `ps`: The symbolic parameters of the system.
 - `iosys`: The simplified MTK `System`
@@ -914,22 +914,19 @@ The covariance matrix of the dynamics noise is ``B_w R_1 B_w^T``, where ``B_w`` 
 - `Ts`: The discretization time step.
 - `R1`: The covariance matrix of the dynamics noise (disturbance inputs) ``w``.
 - `R2`: The covariance matrix of the measurement noise ``e``.
-- `x0map`: A dictionary mapping symbolic variables to their initial values. If a variable is not provided, it is assumed to be initialized to zero.  The value can be a scalar number, in which case the covariance of the initial state is set to `σ0^2*I(nx)`, and the value can be a `Distributions.Normal`, in which case the provided distributions are used as the distribution of the initial state. When passing distributions, all state variables must be provided values.
+- `x0map`: A dictionary mapping symbolic variables to their initial values. If a variable is not provided, the initial value of the model is used, or that determined by the initialization equations if `init = true`. An error is thrown if there is no initial value and `init = false`. The value can be a scalar number, in which case the covariance of the initial state is set to `σ0^2*I(nx)`, and the value can be a `Distributions.Normal`, in which case the provided distributions are used as the distribution of the initial state. When passing distributions, all state variables must be provided values.
 - `pmap`: A dictionary mapping symbolic variables to their values.
-- `σ0`: The standard deviation of the initial state. This is used when `x0map` is not provided.
+- `σ0`: The standard deviation of the initial state. This is used unless `x0map` contains distributions.
 - `init`: If `true`, the initial state is computed using an initialization problem. If `false`, the initial state is computed using the `get_u0` function.
 - `static`: If `true`, static arrays are used for the state and covariance matrix. This can improve performance for small systems.
 - `split`: Passed to `mtkcompile`, see the documentation there. If `true` (default), the parameter object `p` is of type `ModelingToolkit.MTKParameters`, which is required if the matrices depend on the initial value of a variable, `Initial(x)`. If `false`, it is a tuple or a vector.
-- `simplify`: Passed to `mtkcompile`, see the documentation there.
+- `simplify`: Passed to `mtkcompile` for the returned `prob`, see the documentation there. It does not affect the filter.
 - `discretize`: If `true`, the functions `A` and `B` represent the system discretized using zero-order hold. If `false`, they represent the continuous-time system. The option has no effect on constant matrices, see "Discretization" above.
-- `parametricA`: If `true`, the `A` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametricB`: If `true`, the `B` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametricC`: If `true`, the `C` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametricD`: If `true`, the `D` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametricR1`: If `true`, the `R1` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametricR2`: If `true`, the `R2` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `tuplify`: Only used if `split = false` and `init = false`. If `true`, the parameter vector `p` is returned as a tuple instead of an array. This can improve performance for filters with a small number of parameters of heterogeneous types.
-- `warn_initialize_determined`: Passed on to the internal `InitializationProblem` construction, see [`StateEstimationProblem`](@ref).
+- `parametricA`, `parametricB`, `parametricC`, `parametricD`: If `true`, the corresponding field of the returned filter is a function of `(x,u,p,t)`. If `false` (default), it is a constant matrix, evaluated at the parameters and the initial state given by `x0map` and `pmap`. An error is thrown if the matrix depends on the inputs or time.
+- `parametricR1`: If `true`, the `R1` field of the returned filter, `Bw*R1*Bw'`, is a function of `(x,u,p,t)`, otherwise a constant matrix that is evaluated in the same way.
+- `parametricR2`: If `true`, the `R2` field of the returned filter, `R2 + Dw*R1*Dw'`, is a function of `(x,u,p,t)`, otherwise a constant matrix that is evaluated in the same way.
+- `tuplify`: If `true`, the parameter vector `p` is returned as a tuple instead of an array. The argument has no effect if `split = true`, or if `init = true`. This can improve performance for filters with a small number of parameters of heterogeneous types.
+- `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, see [`StateEstimationProblem`](@ref).
 - `kwargs`: Additional keyword arguments passed to `mtkcompile`.
 """
 function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; disturbance_inputs, Ts, R1, R2, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=true, discretize = true, tuplify = true,
