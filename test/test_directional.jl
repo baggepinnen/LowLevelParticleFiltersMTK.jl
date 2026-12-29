@@ -414,18 +414,16 @@ end
             @test loglik(kf, us, ys) ≈ ref
             kf.p.tunable .= set([0.5, 1.0, 1.0]).tunable
         end
-        split || static || continue
-        # A direction that does not enter for p, and a direction that enters only for p
-        kf = get_filter(probp, DirectionalMUKF; discretization = SeeToDee.StrangSplitting)
-        @test isfinite(loglik(kf, us, ys, set([0.0, 1.0, 0.0])))
     end
     @variables q1(t)=1 q2(t)=0
     @named model = System([D(q1) ~ sin(q1) + sin(q1 + a*q2) + u + w, D(q2) ~ -q2, y ~ q1], t, [q1, q2, u, w, y], [a])
     s = complete(model)
     probp = problem(model, [s.u], [s.y], [s.w])
     set = parameter_setter(probp, [s.a])
-    kf = get_filter(remake(probp; p = set([0.0])), DirectionalMUKF)
-    @test_throws "number of directions" predict!(kf, us[1], set([0.5]))
+    for (a1, a2) in ((0.0, 0.5), (0.5, 0.0))
+        kf = get_filter(remake(probp; p = set([a1])), DirectionalMUKF)
+        @test_throws "number of directions" predict!(kf, us[1], set([a2]))
+    end
 end
 
 @testset "nominal point" begin
@@ -549,6 +547,9 @@ evaluate(c::Curve, x) = c.a*x^3
             @test ForwardDiff.derivative(cost1, 1.1) ≈ ForwardDiff.derivative(cost2, 1.1) rtol = 1e-8
             @test allocations(get_filter(prob2, DirectionalMUKF; discretization), inputs[1], SVector{2}(y[1])) == 0
         end
+        # Arrays of dynamic size, also with a parameter that is not a number
+        probd = problem(model, [s.u], [s.q, s.y], [s.w]; split = true, static = false)
+        @test loglik(get_filter(probd, DirectionalMUKF), inputs, y) ≈ loglik(get_filter(prob2, DirectionalMUKF), inputs, y)
     end
 end
 
