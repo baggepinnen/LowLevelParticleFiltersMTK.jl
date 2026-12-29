@@ -168,6 +168,9 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
             p = Tuple(initsol.ps[p] for p in ps)
         end
         x0 = SVector{nx}(initsol[x_sym])
+        if ModelingToolkit.is_split(iosys) # The initial state may be determined by the initialization equations
+            p = ModelingToolkit.setp_oop(iosys, ModelingToolkit.Initial.(x_sym))(p, x0)
+        end
     else
         prob = require_split(() -> ModelingToolkit.ODEProblem(iosys, op, (0.0, Ts); warn_initialize_determined), iosys)
         x0 = SVector{nx}(prob.u0)
@@ -217,7 +220,7 @@ function require_split(f, iosys)
     catch e
         ps = ModelingToolkit.is_split(iosys) ? [] : filter(p -> !(SymbolicUtils.symtype(Symbolics.unwrap(p)) <: Number), parameters(iosys))
         isempty(ps) && rethrow()
-        throw(ArgumentError("The parameters $(join(ps, ", ")) are not scalar numbers, which requires `split = true`. If the model is already compiled, `split = true` must also be passed to `mtkcompile`. The original error is: $(sprint(showerror, e))"))
+        throw(ArgumentError("The parameters $(join(ps, ", ")) are not scalar numbers, which is in general not supported with `split = false`. Construct the problem with `split = true`, and if the model is already compiled, pass `split = true` also to `mtkcompile`. The original error is: $(sprint(showerror, e))"))
     end
 end
 
@@ -391,10 +394,10 @@ function _parameter_indices(prob::StateEstimationProblem, syms)
         elements(s) = _isarraysym(s) ? vec(collect(s)) : [s]
         syms = reduce(vcat, map(elements, syms); init = Num[])
     end
-    for (j, s) in enumerate(syms)
-        for k in 1:j-1
-            isequal(Symbolics.unwrap(syms[k]), Symbolics.unwrap(s)) && throw(ArgumentError("The symbol $s appears more than once in `syms`."))
-        end
+    seen = Set()
+    for s in syms
+        Symbolics.unwrap(s) in seen && throw(ArgumentError("The symbol $s appears more than once in `syms`."))
+        push!(seen, Symbolics.unwrap(s))
     end
     p isa ModelingToolkit.MTKParameters && return syms, inds
     ps = prob.ps
@@ -421,7 +424,7 @@ filt = get_filter(remake(prob; p = setter(θ)), UnscentedKalmanFilter)
 Array-valued parameters, and elements of such parameters, are supported if the problem is constructed with `split = true` (the default). An array-valued parameter in `syms` corresponds to as many consecutive entries of `θ` as the array has elements, in column-major order.
 
 The returned parameter object has the same container type as `prob.p`, and `θ` may contain, e.g., `ForwardDiff.Dual` numbers.
-- `MTKParameters` (`split = true`): The element type of the array that stores the numeric parameters is promoted to accommodate the entries of `θ`. The numeric type of a parameter that is declared with another type than `Real`, such as `n::Int`, or with the metadata `[tunable = false]`, is not changed. The entries of `θ` must be convertible to this type, and differentiation with respect to such parameters results in an `ArgumentError`.
+- `MTKParameters` (`split = true`): The element type of the array that stores the numeric parameters is promoted to accommodate the entries of `θ`. The numeric type of a parameter that is declared with a type such as `n::Int`, or with the metadata `[tunable = false]`, is not changed. The entries of `θ` must be convertible to this type, and differentiation with respect to such parameters results in an `ArgumentError`.
 - `Tuple` (`split = false`): The entries that are not replaced are kept as they are, and the replaced entries take the types of the entries of `θ`. The construction of the tuple is type stable.
 - `AbstractVector`: The element type is promoted to accommodate the entries of `θ`.
 
@@ -477,12 +480,19 @@ end
 end
 
 function _set_parameters(s::ParameterSetter{nothing, <:ModelingToolkit.MTKParameters}, θ)
+    θ = _concrete_eltype(θ) # The declared types of the parameters are otherwise not enforced by setp_oop
     eltype(θ) <: ForwardDiff.Dual && !isempty(s.setp.fixed) && _throw_fixed_type(s)
     s.setp.set(s.p0, θ)
 end
 
+function _concrete_eltype(θ)
+    isconcretetype(eltype(θ)) && return θ
+    T = mapreduce(typeof, promote_type, θ; init = Union{})
+    isconcretetype(T) ? T[θ...] : θ
+end
+
 @noinline function _throw_fixed_type(s::ParameterSetter)
-    throw(ArgumentError("Differentiation with respect to the parameters $(s.setp.fixed) is not supported, since they are declared with a type other than `Real`, or with the metadata `[tunable = false]`. Omit the declaration, or, if all parameters are scalar numbers, construct the problem with `split = false`."))
+    throw(ArgumentError("Differentiation with respect to the parameters $(s.setp.fixed) is not supported, since they are declared with a type such as `Int`, or with the metadata `[tunable = false]`. Omit the declaration, or, if all parameters are scalar numbers, construct the problem with `split = false`."))
 end
 
 function _set_parameters(s::ParameterSetter{nothing, <:AbstractVector}, θ)

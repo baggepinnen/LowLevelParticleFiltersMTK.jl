@@ -115,6 +115,8 @@ plot!(fsole.t, reduce(hcat, x)')
     @named nonlinear = System([D(x) ~ -a*x^2 + u + w, y ~ x], t, [x, u, w, y], [a])
     (; kf) = @test_logs (:warn, r"matrix A depends on the state") match_mode=:any KalmanFilter(complete(nonlinear), [u], [y]; disturbance_inputs = [w], R1, R2, Ts, x0map = [x => 7])
     @test kf.A ≈ [-28;;]
+    @named bilinear = System([D(x) ~ -u*x + w, y ~ x], t, [x, u, w, y], [])
+    @test_throws "requires `parametricA = true`" KalmanFilter(complete(bilinear), [u], [y]; disturbance_inputs = [w], R1, R2, Ts)
 
     # Elements of an array as inputs, and an initial state that is determined by an initialization equation
     @variables q(t) (v(t))[1:2]

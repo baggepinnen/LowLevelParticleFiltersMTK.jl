@@ -238,6 +238,10 @@ end
     settern = parameter_setter(arrayprob(), [carr.n])
     @test settern([2.0]).constant == ([2],)
     @test_throws "Differentiation" settern([ForwardDiff.Dual(2.0, 1.0)])
+    settern = parameter_setter(arrayprob(), [carr.a, carr.n]) # Mixed types
+    @test settern(Real[1.5, 2]).constant == settern((1.5, 2)).constant == ([2],)
+    @test_throws InexactError settern(Real[1.5, 2.5])
+    @test_throws "Differentiation" settern(Real[1.5, ForwardDiff.Dual(2.0, 1.0)])
     for init in (false, true)
         proba = arrayprob(; init)
         @test get_parameters(proba, [carr.q, carr.c]) == [2.0, 3.0, 4.0]
