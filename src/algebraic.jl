@@ -13,6 +13,7 @@ struct AlgebraicBlock{F,I<:SVector,S}
     residual::F # PartiallyLinearFunction of [v; z]
     inds::I
     variables::S
+    required::Vector{Int} # The indices of all algebraic variables on which the solution depends, including inds
 end
 
 # All algebraic equations, with the state of the solver. The latest solution is used as the initial guess
@@ -47,7 +48,8 @@ _strip_dual(x::AbstractArray{<:ForwardDiff.Dual}) = map(_strip_dual, x)
 _strip_dual(x::AbstractArray{T}) where T<:Real = isconcretetype(T) ? x : map(_strip_dual, x) # May contain dual numbers
 # The parameters may be a long tuple, for which the result type of map is not inferred
 @generated function _strip_dual(x::T) where T<:Tuple
-    any(P -> _nesting(P <: AbstractArray ? eltype(P) : P) > 0, fieldtypes(T)) || return :x
+    may_contain_dual(P) = P <: AbstractArray ? _nesting(eltype(P)) > 0 || eltype(P) <: Real && !isconcretetype(eltype(P)) : _nesting(P) > 0
+    any(may_contain_dual, fieldtypes(T)) || return :x
     :(tuple($((:(_strip_dual(x[$i])) for i in 1:fieldcount(T))...)))
 end
 function _strip_dual(p::ModelingToolkit.MTKParameters)
@@ -114,7 +116,8 @@ function _newton(f::F, y0; maxiters = 100) where F
         _finite(Δ) || return y, _is_rounding_error(f, y, r)
         if all(abs.(Δ) .<= 100eps(T) .* abs.(y)) || _is_rounding_error(f, y, r)
             y⁺ = y + Δ
-            return _finite(_evaluate(f, y⁺)) ? y⁺ : y, true
+            r⁺ = _evaluate(f, y⁺)
+            return all(abs.(r⁺) .<= abs.(r)) ? y⁺ : y, true
         end
         weights = max.(abs.(y), abs.(Δ), floatmin(T))
         size, α = maximum(abs.(Δ) ./ weights), one(T)
@@ -128,10 +131,15 @@ function _newton(f::F, y0; maxiters = 100) where F
             α /= 2
             # Without progress, the current point is a solution if the remaining correction is caused by rounding errors. These are not
             # proportional to y if y is close to zero
-            α < eps(T)^(1//3) && return y, all(abs.(Δ) .<= max.(eps(T)^(2//3) .* abs.(y), 10eps(T)))
+            α < eps(T)^(1//3) && return y, all(abs.(Δ) .<= max.(eps(T)^(2//3) .* abs.(y), 10eps(T))) && _changes_sign(f, y, r, 100Δ)
         end
     end
-    y, false
+    y, _finite(r) && _is_rounding_error(f, y, r)
+end
+# In contrast to a local minimum of the residual, all residuals change sign and increase in magnitude if y is a solution
+function _changes_sign(f, y, r, δ)
+    r⁻, r⁺ = _evaluate(f, y - δ), _evaluate(f, y + δ)
+    all(iszero.(r) .| (r⁻ .* r⁺ .< 0) .& (min.(abs.(r⁻), abs.(r⁺)) .> 10 .* abs.(r)))
 end
 _is_rounding_error(f, y, r) = all(abs.(r) .<= 10eps(eltype(r)) .* _magnitude(f, y))
 
@@ -150,7 +158,7 @@ function _bracket(f::F, y0::SVector{1,T}) where {F,T}
     g(y) = _evaluate(f, SVector(y))[1]
     a = b = y0[1]
     ga = gb = g(a)
-    δ = iszero(a) ? eps(T) : cbrt(eps(T)) * abs(a) # The scale of the solution is unknown if the initial guess is zero
+    δ = max(cbrt(eps(T)) * abs(a), eps(T)) # The scale of the solution is unknown if the initial guess is close to zero
     while signbit(ga) == signbit(gb) || !isfinite(ga)
         a⁻, b⁺ = a - δ, b + δ
         isfinite(a⁻) && isfinite(b⁺) || return y0, false
@@ -181,12 +189,10 @@ function _bracket(f::F, y0::SVector{1,T}) where {F,T}
     SVector(y), iszero(r) || large(g(y - distance)) && large(g(y + distance)) || _is_rounding_error(f, SVector(y), SVector(r))
 end
 
-# The result of a solver provided by the user is refined, and is accepted if it is close to a solution
+# The result of a solver provided by the user is refined and verified by the Newton method
 function _solve(solver, f, y0::SVector{n,T}) where {n,T}
     y = SVector{n,T}(solver(f, y0))
-    _finite(y) || return y, false
-    y⁺, converged = _newton(f, y)
-    y⁺, converged && all(abs.(y⁺ - y) .<= cbrt(eps(T)) .* max.(abs.(y), abs.(y⁺), abs.(y0)))
+    _finite(y) ? _newton(f, y) : (y, false)
 end
 
 @noinline function _throw_not_solved(variables, y0, x)
@@ -209,7 +215,7 @@ function _solve_block(eqs::AlgebraicEquations, b::AlgebraicBlock, ζM, ζL, z::S
     values = residual(_strip_dual(z), _strip_dual(ζM), _strip_dual(ζL), _strip_dual(u), _strip_dual(p), _strip_dual(t)) # map over a tuple would prevent inference, since the function is called by map
     guess = eqs.latest[][b.inds]
     # The type of the residual is normally inferred, in which case the function is not called
-    Base.promote_op(values, typeof(guess)) <: SVector{<:Any,<:AbstractFloat} || !(eltype(values(guess)) <: ForwardDiff.Dual) || _throw_dual(b.variables)
+    Base.promote_op(values, typeof(guess)) <: SVector{<:Any,<:AbstractFloat} || !(eltype(_evaluate(values, guess)) <: ForwardDiff.Dual) || _throw_dual(b.variables)
     y, converged = _solve(eqs.solver, values, guess)
     if !converged
         guess = eqs.initial_guess[b.inds]
@@ -319,7 +325,9 @@ end
 function _reduce_output(g, eqs, prob, sym, from_start)
     guess = from_start ? eqs.initial_guess : eqs.latest[]
     exprs = _substitute_observed(prob.iosys, sym)
-    blocks = any(o -> any(o, exprs), Occurrence.(prob.state[prob.a_inds])) ? eqs.blocks : ()
+    used = findall(zi -> any(Occurrence(zi), exprs), prob.state[prob.a_inds])
+    required = reduce(vcat, (b.required for b in eqs.blocks if !isdisjoint(b.inds, used)); init = Int[])
+    blocks = filter(b -> !isdisjoint(b.inds, required), eqs.blocks)
     ReducedOutput(g, AlgebraicEquations(blocks, eqs.nv, eqs.descriptor, eqs.x_inds, eqs.solver, eqs.initial_guess, Ref(guess)), zeros(SVector{prob.nw}))
 end
 
@@ -439,7 +447,7 @@ function _reduced_model(prob, input_dependent, static)
     contains = [Occurrence(zi) for zi in z]
     blocks, depends = _blocks([c(r) for r in residuals, c in contains])
     linear(exprs, v; kwargs...) = PartiallyLinearFunction(exprs, v, u, prob.ps, t; iosys, static, kwargs...)
-    algebraic = map(((e, c),) -> AlgebraicBlock(linear(residuals[e], [x; w; z]), SVector{length(c)}(c), string.(z[c])), blocks)
+    algebraic = map(((e, c),) -> AlgebraicBlock(linear(residuals[e], [x; w; z]), SVector{length(c)}(c), string.(z[c]), findall(depends[c[1], :])), blocks)
     guess = _initial_guess(prob) # Replaced by _select_solver
     indices(v) = static ? SVector{length(v)}(v) : v
     equations_for(blocks) = AlgebraicEquations(Tuple(blocks), Val(length(x) + length(w)), indices(invperm([x_inds; a_inds])), indices(x_inds), nothing, guess, Ref(guess))

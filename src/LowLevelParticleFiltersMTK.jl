@@ -722,7 +722,8 @@ function Base.getindex(osol::StateEstimationSolution, sym; dist=false, Nsamples:
 
     # The initial guess for the algebraic variables is the solution for the previous time
     from_start = algebraic_equations(f) !== nothing
-    from_start && inds != eachindex(xt) && return getindex(osol, sym; dist, Nsamples)[inds]
+    last_ind = maximum(inds; init = 0)
+    from_start && inds != 1:last_ind && return getindex(osol, sym; dist, Nsamples, inds = 1:last_ind)[inds]
     if dist
         g = EstimatedOutput(f, prob, vcat(sym); from_start)# ModelingToolkit.build_explicit_observed_function(prob.iosys, vcat(sym); prob.inputs, prob.disturbance_inputs)
         timevec = range(0, step=f.Ts, length=length(xt))

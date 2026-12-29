@@ -144,9 +144,11 @@ end
     # The derivative is not defined at the solution, which is equal to the initial guess
     kf, = filter_for((z, a) -> (z + 40)^3 - a^3)
     @test_throws "derivatives of the algebraic variables" ForwardDiff.derivative(a -> kf.measurement(SA[a], SA[0.0], kf.p, 0.0)[1], 0.0)
-    # The result of an inaccurate solver is not accepted
+    # The result of an inaccurate solver is refined
     _, prob, s = filter_for((z, a) -> z + z^3 - a)
-    @test_throws "could not be solved for the variables" value((get_filter(prob, DirectionalMUKF; constraint_solver = (f, z0) -> z0), prob, s))
+    a1, z1 = value((get_filter(prob, DirectionalMUKF; constraint_solver = (f, z0) -> z0 .* 0), prob, s))
+    @test z1 + z1^3 ≈ a1
+    @test_throws "could not be solved for the variables" value((get_filter(prob, DirectionalMUKF; constraint_solver = (f, z0) -> z0 .* NaN), prob, s))
 end
 
 end
