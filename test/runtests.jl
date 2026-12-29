@@ -199,7 +199,7 @@ end
         pmap = Dict(cps.a => 3.5),
         init = true)
     # Single parameter `a` set via pmap, read back from initsol.ps[a]
-    @test prob_init.p == (3.5,)
+    @test get_parameters(prob_init, cps.a) == [3.5]
 
     # End-to-end: filter should run on the trajectory
     ekf_init = get_filter(prob_init, ExtendedKalmanFilter)
@@ -249,6 +249,13 @@ end
     args = SA[5.0], SA[0.1, 0.2], p, 0.0
     @test prob.f_cont(args...) ≈ [-5 + 25*3 + 0.1]
     @test prob.g(args...) ≈ EstimatedOutput(ekf, prob, prob.outputs)(args...) ≈ [25*3 + 0.2]
+
+    # An initial state that is determined by an initialization equation
+    @variables x(t) u(t) w(t) y(t)
+    @named model = System([D(x) ~ Initial(x)*x + u + w, y ~ x], t, [x, u, w, y], [Initial(x)]; initialization_eqs = [x ~ 7])
+    prob = StateEstimationProblem(model, [u], [y]; disturbance_inputs = [w], df, dg, discretization, Ts, init = true)
+    @test prob.d0.μ ≈ [7]
+    @test prob.f_cont(prob.d0.μ, SA[0.0], prob.p, 0.0) ≈ [49]
 end
 
 @testset "compiled model with additional inputs" begin

@@ -83,7 +83,7 @@ A structure representing a state-estimation problem.
 - `init`: If `true`, the initial state is computed using an initialization problem. If `false`, the initial state is computed using the `get_u0` function.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, default matches MTK's `true`.
 - `static`: If `true` (default), static arrays are used for the state and the covariance matrix, and the output function `prob.g` returns an `SVector` if the covariance matrix of `dg` is a static array or the number of outputs is at most $(MAX_STATIC_OUTPUTS). Otherwise, or if there are no outputs, `prob.g` returns a `Vector`. Use `static = false` for models with a large state dimension, for which the compilation time with static arrays is long.
-- `split`: If `false` (default), the parameter object `prob.p` is a tuple in which the first entries are the values of `prob.ps`, possibly followed by additional entries, such as initial values. If `true`, it is of type `ModelingToolkit.MTKParameters`, which is required for models with struct-valued parameters, for models in which the dynamics or the outputs depend on the initial value of a variable, `Initial(x)`, and for models with array-valued parameters unless `init = true`.
+- `split`: If `true` (default), the parameter object `prob.p` is of type `ModelingToolkit.MTKParameters`. Numeric parameters without a declared type are stored as floating-point numbers. If `false`, it is a tuple in which the first entries are the values of `prob.ps`, possibly followed by additional entries, such as initial values. All model parameters must then be scalar numbers, with the exception of vector-valued parameters if `init = true`, and the dynamics and the outputs must not depend on the initial value of a variable, `Initial(x)`. Use [`parameter_setter`](@ref) and [`get_parameters`](@ref) to access the parameters independently of the type of `prob.p`. The option has no effect if `model` is already compiled, the value passed to `mtkcompile` is then used.
 - `inline_linear_sccs`: If `true` (default), algebraic equations that are linear in the algebraic variables, e.g., accelerations determined by a mass matrix, are solved as a part of the dynamics. The corresponding variables are then not a part of the state. This can fail for models with nonlinear algebraic equations, for which ModelingToolkit may report a cycle in the equations. If `false`, these equations may remain as algebraic equations, which requires a filter that supports them, such as the `DAEUnscentedKalmanFilter`. The option has no effect if `model` is already compiled, or if the keyword argument `reassemble_alg` of `mtkcompile` is provided.
 - `xscalemap`: A dictionary mapping state variables to scaling factors. This is used to scale the state variables during integration to improve numerical stability. If a variable is not provided, it is assumed to have a scaling factor of 1.0. If provided, `discretization` is a function with signature `discretization(f_cont, Ts, x_inds, alg_inds, nu, scale_x)` where `scale_x` is a vector of scaling factors for the state variables.
 
@@ -97,7 +97,7 @@ sol       = StateEstimationSolution(filtersol, prob)   # Package into higher-lev
 plot(sol, idxs=[prob.state; prob.outputs; prob.inputs]) # Plot the solution
 ```
 """
-function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = false, simplify=false, force_SA=true, inline_linear_sccs = true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
+function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=false, force_SA=true, inline_linear_sccs = true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
 
     # We always generate two versions of the dynamics function, the difference between them is that one has a signature augmented with disturbance inputs w, f(x,u,p,t,w), and the other does not, f(x,u,p,t).
     # The particular filter used for estimation dictates which version of the dynamics function will be used.
@@ -157,7 +157,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     end
     op = merge(inputmap, op, pmap, Dict(k => 0.0 for k in keys(work_arrays)))
     if init
-        initprob = ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined)
+        initprob = require_split(() -> ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined), iosys)
         initsol = solve(initprob)
         # Read parameters from the solution, not the problem: initialization may solve
         # for parameter values, in which case initprob.ps[p] returns the pre-solve guess.
@@ -168,8 +168,11 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
             p = Tuple(initsol.ps[p] for p in ps)
         end
         x0 = SVector{nx}(initsol[x_sym])
+        if ModelingToolkit.is_split(iosys) # The initial state may be determined by the initialization equations
+            p = ModelingToolkit.setp_oop(iosys, ModelingToolkit.Initial.(x_sym))(p, x0)
+        end
     else
-        prob = ModelingToolkit.ODEProblem(iosys, op, (0.0, Ts); warn_initialize_determined)
+        prob = require_split(() -> ModelingToolkit.ODEProblem(iosys, op, (0.0, Ts); warn_initialize_determined), iosys)
         x0 = SVector{nx}(prob.u0)
         p0 = prob.p
         # x0 = SVector{nx}(ModelingToolkit.get_u0(iosys, op))
@@ -208,6 +211,17 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     check_initial_values(f_cont.fa, prob, "dynamics") # Includes the terms that are zero without disturbances
     check_initial_values(g.f, prob, "outputs")
     prob
+end
+
+# Call f(). ModelingToolkit throws errors that do not indicate the cause if a parameter is not a scalar number and split = false
+function require_split(f, iosys)
+    try
+        f()
+    catch e
+        ps = ModelingToolkit.is_split(iosys) ? [] : filter(p -> !(SymbolicUtils.symtype(Symbolics.unwrap(p)) <: Number), parameters(iosys))
+        isempty(ps) && rethrow()
+        throw(ArgumentError("The parameters $(join(ps, ", ")) are not scalar numbers, which is in general not supported with `split = false`. Construct the problem with `split = true`, and if the model is already compiled, pass `split = true` also to `mtkcompile`. The original error is: $(sprint(showerror, e))"))
+    end
 end
 
 # Array that the generated code writes to when a linear system of equations is solved. Each filter has its own work arrays, such
@@ -300,10 +314,11 @@ end
 
 Callable object returned by [`parameter_setter`](@ref). `setter(θ)` returns a parameter object with the entries corresponding to the symbols `setter.syms` replaced by the entries of `θ`.
 """
-struct ParameterSetter{IDX, P, S}
+struct ParameterSetter{IDX, P, S, F}
     p0::P
     syms::S
     inds::Vector{Int}
+    setp::F # If p0 is of type MTKParameters, the function (p, θ) that replaces the parameters, and those for which the numeric type is fixed
 end
 
 function Base.show(io::IO, s::ParameterSetter)
@@ -319,19 +334,25 @@ end
 _isin(s, collection) = any(x -> isequal(Symbolics.unwrap(x), s), collection)
 
 function _parameter_index(prob::StateEstimationProblem, sym)
+    iosys = prob.iosys
+    is_split = ModelingToolkit.is_split(iosys)
     s = Symbolics.unwrap(sym)
     i = findfirst(x -> isequal(Symbolics.unwrap(x), s), prob.ps)
     if i !== nothing
-        _isarraysym(s) && throw(ArgumentError("The parameter $s is array-valued. Array-valued parameters are not supported, declare scalar parameters instead."))
+        _isarraysym(s) && !is_split && throw(ArgumentError("The parameter $s is array-valued, which requires that the problem is constructed with `split = true`."))
         return i
     end
-    iosys = prob.iosys
-    if _is_array_element(s)
-        throw(ArgumentError("The symbol $s is an element of an array-valued parameter. Array-valued parameters are not supported, declare scalar parameters instead."))
+    array = _is_array_element(s) ? SymbolicUtils.arguments(s)[1] : s
+    if _is_array_element(s) && !_isin(s, [prob.inputs; prob.disturbance_inputs])
+        i = findfirst(x -> isequal(Symbolics.unwrap(x), array), prob.ps)
+        if i !== nothing
+            is_split || throw(ArgumentError("The symbol $s is an element of an array-valued parameter, which requires that the problem is constructed with `split = true`."))
+            return i
+        end
     end
     bp = ModelingToolkit.bound_parameters(iosys)
-    if _isin(s, bp)
-        binding = get(ModelingToolkit.bindings(iosys), s, nothing)
+    if _isin(array, bp)
+        binding = get(ModelingToolkit.bindings(iosys), array, nothing)
         bstr = binding === nothing ? "" : " (bound to $binding)"
         throw(ArgumentError("The parameter $s is a bound parameter$bstr. Its value is computed from other parameters by the generated code and it is not part of the parameter object. Set the parameters it depends on instead."))
     end
@@ -347,6 +368,9 @@ function _parameter_index(prob::StateEstimationProblem, sym)
     if _isin(s, ModelingToolkit.observables(iosys))
         throw(ArgumentError("The symbol $s is an observed variable of the problem, not a parameter."))
     end
+    if _is_initial(s)
+        throw(ArgumentError("The symbol $s is an initial value, not a parameter. The distribution of the initial state is given by `d0`, use `remake(prob; d0)` to change it. If the equations depend on `$s`, its value in the parameter object is changed by `ModelingToolkit.setp_oop(prob.iosys, [$s])(prob.p, [value])`."))
+    end
     # A symbol obtained from a model that was not completed is namespaced with the name of the model
     name = string(s)
     if occursin('₊', name)
@@ -361,20 +385,27 @@ end
 
 function _parameter_indices(prob::StateEstimationProblem, syms)
     p = prob.p
-    p isa Union{Tuple, AbstractVector} || throw(ArgumentError("The parameter object `prob.p` must be a `Tuple` or an `AbstractVector`, got $(typeof(p)). Parameter objects of other types are obtained when the problem is constructed with `split = true`, for which `ModelingToolkit.setp_oop(prob.iosys, syms)(prob.p, θ)` returns a parameter object with new values. If all parameters are scalar numbers, the problem can also be constructed with `split = false` (the default)."))
-    syms = syms isa Union{AbstractVector, Tuple} ? collect(syms) : [syms]
-    for (j, s) in enumerate(syms)
-        for k in 1:j-1
-            isequal(Symbolics.unwrap(syms[k]), Symbolics.unwrap(s)) && throw(ArgumentError("The symbol $s appears more than once in `syms`."))
-        end
+    if (p isa ModelingToolkit.MTKParameters) != ModelingToolkit.is_split(prob.iosys) || !(p isa Union{Tuple, AbstractVector, ModelingToolkit.MTKParameters})
+        throw(ArgumentError("The parameter object `prob.p` must be of type `MTKParameters` if the model is compiled with `split = true`, and otherwise a `Tuple` or an `AbstractVector`, got $(typeof(p))."))
     end
+    syms = syms isa Union{AbstractVector, Tuple} && !_isarraysym(syms) ? collect(syms) : [syms]
     inds = Int[_parameter_index(prob, s) for s in syms]
+    if p isa ModelingToolkit.MTKParameters
+        elements(s) = _isarraysym(s) ? vec(collect(s)) : [s]
+        syms = reduce(vcat, map(elements, syms); init = Num[])
+    end
+    seen = Set()
+    for s in syms
+        Symbolics.unwrap(s) in seen && throw(ArgumentError("The symbol $s appears more than once in `syms`."))
+        push!(seen, Symbolics.unwrap(s))
+    end
+    p isa ModelingToolkit.MTKParameters && return syms, inds
     ps = prob.ps
     length(p) >= length(ps) || throw(ArgumentError("The parameter object `prob.p` has length $(length(p)), which is smaller than the number of parameters length(prob.ps) = $(length(ps)). The correspondence between `prob.p` and `prob.ps` cannot be established."))
     # The entries of p correspond to the entries of ps only if array-valued parameters are not flattened into p
     for k in 1:(isempty(inds) ? 0 : maximum(inds))
         if _isarraysym(Symbolics.unwrap(ps[k])) && !(p[k] isa AbstractArray)
-            throw(ArgumentError("The parameter object `prob.p` stores the array-valued parameter $(ps[k]) in flattened form, the correspondence between `prob.p` and `prob.ps` cannot be established. Array-valued parameters are not supported, declare scalar parameters instead."))
+            throw(ArgumentError("The parameter object `prob.p` stores the array-valued parameter $(ps[k]) in flattened form, the correspondence between `prob.p` and `prob.ps` cannot be established. Construct the problem with `split = true`."))
         end
     end
     syms, inds
@@ -384,15 +415,20 @@ end
     setter = parameter_setter(prob::StateEstimationProblem, syms)
     p = setter(θ)
 
-Return a callable object that maps a parameter vector `θ` to a parameter object for `prob`. The returned parameter object is a copy of `prob.p` with the entries corresponding to the symbolic parameters `syms` replaced by the corresponding entries of `θ`, such that `length(θ) == length(syms)`. The result is intended to be passed to [`remake`](@ref) or to the `p` keyword of [`get_filter`](@ref), e.g.,
+Return a callable object that maps a parameter vector `θ` to a parameter object for `prob`. The returned parameter object is a copy of `prob.p` with the entries corresponding to the symbolic parameters `syms` replaced by the corresponding entries of `θ`, such that `length(θ) == length(syms)` if all parameters are scalar. The result is intended to be passed to [`remake`](@ref) or to the `p` keyword of [`get_filter`](@ref), e.g.,
 ```julia
 setter = parameter_setter(prob, [cmodel.c, cmodel.k])
 filt = get_filter(remake(prob; p = setter(θ)), UnscentedKalmanFilter)
 ```
 
-The returned parameter object has the same container type as `prob.p`. If `prob.p` is a `Tuple` (the default), the entries that are not replaced are kept as they are, and the replaced entries take the types of the entries of `θ`, which makes the setter suitable for use with automatic differentiation, e.g., using `ForwardDiff`. The construction of the tuple is type stable. If `prob.p` is an `AbstractVector`, a copy with the element type promoted to accommodate the entries of `θ` is returned.
+Array-valued parameters, and elements of such parameters, are supported if the problem is constructed with `split = true` (the default). An array-valued parameter in `syms` corresponds to as many consecutive entries of `θ` as the array has elements, in column-major order.
 
-The symbols in `syms` are given as symbolic variables of the completed model, e.g., `complete(model).k`. Bound parameters (parameters defined as expressions of other parameters), inputs, disturbance inputs, state variables, observed variables and array-valued parameters are not supported and result in an `ArgumentError`. Bound parameters are recomputed from the parameters they depend on by the generated code.
+The returned parameter object has the same container type as `prob.p`, and `θ` may contain, e.g., `ForwardDiff.Dual` numbers.
+- `MTKParameters` (`split = true`): The element type of the array that stores the numeric parameters is promoted to accommodate the entries of `θ`. The numeric type of a parameter that is declared with a type such as `n::Int`, or with the metadata `[tunable = false]`, is not changed. The entries of `θ` must be convertible to this type, and differentiation with respect to such parameters results in an `ArgumentError`.
+- `Tuple` (`split = false`): The entries that are not replaced are kept as they are, and the replaced entries take the types of the entries of `θ`. The construction of the tuple is type stable.
+- `AbstractVector`: The element type is promoted to accommodate the entries of `θ`.
+
+The symbols in `syms` are given as symbolic variables of the completed model, e.g., `complete(model).k`. Bound parameters (parameters defined as expressions of other parameters), inputs, disturbance inputs, state variables and observed variables are not supported and result in an `ArgumentError`. Bound parameters are recomputed from the parameters they depend on by the generated code.
 
 See also [`get_parameters`](@ref) to obtain the current values of the parameters, e.g., as an initial guess for `θ`.
 """
@@ -407,25 +443,31 @@ function parameter_setter(prob::StateEstimationProblem, syms)
     else
         IDX = nothing
     end
-    ParameterSetter{IDX, typeof(p0), typeof(syms)}(p0, syms, inds)
+    setp = nothing
+    if p0 isa ModelingToolkit.MTKParameters
+        fixed = filter(sym -> !(ModelingToolkit.parameter_index(prob.iosys, sym).portion isa ModelingToolkit.SciMLStructures.Tunable), syms)
+        setp = (; set = ModelingToolkit.setp_oop(prob.iosys, syms), fixed)
+    end
+    ParameterSetter{IDX, typeof(p0), typeof(syms), typeof(setp)}(p0, syms, inds, setp)
 end
 
 """
     get_parameters(prob::StateEstimationProblem, syms)
 
-Return a vector containing the current values of the parameters `syms` in `prob.p`. The result is, e.g., useful as an initial guess for the parameter vector `θ` passed to a setter obtained from [`parameter_setter`](@ref). The same restrictions on `syms` as for `parameter_setter` apply.
+Return a vector containing the current values of the parameters `syms` in `prob.p`. The result is, e.g., useful as an initial guess for the parameter vector `θ` passed to a setter obtained from [`parameter_setter`](@ref). The values are ordered as the entries of `θ`, and the same restrictions on `syms` as for `parameter_setter` apply.
 """
 function get_parameters(prob::StateEstimationProblem, syms)
-    _, inds = _parameter_indices(prob, syms)
+    syms, inds = _parameter_indices(prob, syms)
+    prob.p isa ModelingToolkit.MTKParameters && return ModelingToolkit.getp(prob.iosys, syms)(prob.p)
     [prob.p[i] for i in inds]
 end
 
 @noinline function _throw_length_mismatch(s::ParameterSetter, θ)
-    throw(ArgumentError("The parameter vector has length $(length(θ)), but the setter was constructed for $(length(s.inds)) parameters $(s.syms)."))
+    throw(ArgumentError("The parameter vector has length $(length(θ)), but the setter was constructed for $(length(s.syms)) parameters $(s.syms)."))
 end
 
 function (s::ParameterSetter)(θ)
-    length(θ) == length(s.inds) || _throw_length_mismatch(s, θ)
+    length(θ) == length(s.syms) || _throw_length_mismatch(s, θ)
     _set_parameters(s, θ)
 end
 
@@ -435,6 +477,22 @@ end
         p0 = s.p0
         tuple($(exprs...))
     end
+end
+
+function _set_parameters(s::ParameterSetter{nothing, <:ModelingToolkit.MTKParameters}, θ)
+    θ = _concrete_eltype(θ) # The declared types of the parameters are otherwise not enforced by setp_oop
+    eltype(θ) <: ForwardDiff.Dual && !isempty(s.setp.fixed) && _throw_fixed_type(s)
+    s.setp.set(s.p0, θ)
+end
+
+function _concrete_eltype(θ)
+    isconcretetype(eltype(θ)) && return θ
+    T = mapreduce(typeof, promote_type, θ; init = Union{})
+    isconcretetype(T) ? T[θ...] : θ
+end
+
+@noinline function _throw_fixed_type(s::ParameterSetter)
+    throw(ArgumentError("Differentiation with respect to the parameters $(s.setp.fixed) is not supported, since they are declared with a type such as `Int`, or with the metadata `[tunable = false]`. Omit the declaration, or, if all parameters are scalar numbers, construct the problem with `split = false`."))
 end
 
 function _set_parameters(s::ParameterSetter{nothing, <:AbstractVector}, θ)
@@ -823,10 +881,25 @@ end
 """
     kf, x_sym, ps, iosys, mats, prob = KalmanFilter(model::System, inputs, outputs; disturbance_inputs, Ts, R1, R2, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=true, discretize = true, tuplify = true, parametricA = false, parametricB = false, parametricC = false, parametricD = false, parametricR1 = false, parametricR2 = false, warn_initialize_determined = true, kwargs...)
 
-Construct a Kalman filter for a linear MTK ODESystem. No check is performed to verify that the system is truly linear. The matrices are the Jacobians of the equations. For a nonlinear system, they depend on `(x,u,p,t)`, which requires the corresponding `parametric` arguments.
+Construct a Kalman filter for a linear MTK ODESystem. No check is performed to verify that the system is truly linear. The matrices are the Jacobians of the equations. For a nonlinear system, the constant terms of the linearization are not included, and a warning is printed if a matrix that depends on the state is evaluated at the initial state, see below.
+
+# Discretization
+Each matrix is a function of `(x,u,p,t)` if the corresponding argument `parametricA`, `parametricB`, ... is `true`. Otherwise, it is a constant matrix, evaluated at the values in `x0map` and `pmap`. A matrix that depends on the inputs or time must be a function. *Constant matrices `A` and `B` are always those of the continuous-time system*, also if `discretize = true`. They are stored for use in user code, e.g., for discretization with a different sample interval in each time step. The matrices of the filter are
+
+| `discretize` | `parametricA` | `parametricB` | `kf.A` | `kf.B` |
+|:-------------|:--------------|:--------------|:-------|:-------|
+| `true`  | `true`  | `true`  | discrete-time function   | discrete-time function |
+| `true`  | `true`  | `false` | discrete-time function   | continuous-time matrix |
+| `true`  | `false` | `true`  | continuous-time matrix   | discrete-time function |
+| `true`  | `false` | `false` | continuous-time matrix   | continuous-time matrix |
+| `false` | any     | any     | continuous-time function or matrix | continuous-time function or matrix |
+
+The filter can be used without further processing only if both `A` and `B` are discrete-time functions, i.e., with `parametricA = true, parametricB = true, discretize = true`. In all other cases, the user must discretize the continuous-time matrices before filtering. For a system without control inputs, `B` is empty and `parametricA = true` is sufficient.
+
+The covariance matrix of the dynamics noise is ``B_w R_1 B_w^T``, where ``B_w`` is the input matrix of the disturbance inputs in continuous time, for all values of `discretize`. This differs from [`get_filter`](@ref) for the `ExtendedKalmanFilter`, the `UnscentedKalmanFilter` and the `DirectionalMUKF`, where the disturbance inputs act on the discretized dynamics.
 
 ## Returns:
-- `kf`: A Kalman filter. Each of the fields `A,B,C,D,R1,R2` is a function of `(x,u,p,t)` if the corresponding `parametric` argument is `true`, otherwise it is a constant matrix.
+- `kf`: A Kalman filter. Each of the fields `A,B,C,D,R1,R2` is a function of `(x,u,p,t)` if the corresponding `parametric` argument is `true`, otherwise it is a constant matrix. See "Discretization" above for the contents of `A` and `B`.
 - `x_sym`: The symbolic state variables of the system.
 - `ps`: The symbolic parameters of the system.
 - `iosys`: The simplified MTK `System`
@@ -848,10 +921,10 @@ Construct a Kalman filter for a linear MTK ODESystem. No check is performed to v
 - `static`: If `true`, static arrays are used for the state and covariance matrix. This can improve performance for small systems.
 - `split`: Passed to `mtkcompile`, see the documentation there. If `true` (default), the parameter object `p` is of type `ModelingToolkit.MTKParameters`, which is required if the matrices depend on the initial value of a variable, `Initial(x)`. If `false`, it is a tuple or a vector.
 - `simplify`: Passed to `mtkcompile` for the returned `prob`, see the documentation there. It does not affect the filter.
-- `discretize`: If `true`, `A` is discretized using zero-order hold if `parametricA = true`, and `B` if `parametricB = true`. Otherwise, i.e., also with the default arguments, the matrix is that of the continuous-time system. If `false`, matrices/functions are generated for the continuous-time system, in which case the user must handle discretization themselves (filtering with a continuous-time system without discretization will yield nonsensical results).
-- `parametricA`, `parametricB`, `parametricC`, `parametricD`: If `true`, the corresponding field of the returned filter is a function of `(x,u,p,t)`. If `false` (default), it is a constant matrix, and an error is thrown if the matrix depends on parameters, state variables, inputs or time.
-- `parametricR1`: If `true`, the `R1` field of the returned filter, `Bw*R1*Bw'`, is a function of `(x,u,p,t)`. This is required if `Bw` is not constant.
-- `parametricR2`: If `true`, the `R2` field of the returned filter, `R2 + Dw*R1*Dw'`, is a function of `(x,u,p,t)`. This is required if `Dw` is not constant.
+- `discretize`: If `true`, the functions `A` and `B` represent the system discretized using zero-order hold. If `false`, they represent the continuous-time system. The option has no effect on constant matrices, see "Discretization" above.
+- `parametricA`, `parametricB`, `parametricC`, `parametricD`: If `true`, the corresponding field of the returned filter is a function of `(x,u,p,t)`. If `false` (default), it is a constant matrix, evaluated at the parameters and the initial state given by `x0map` and `pmap`. An error is thrown if the matrix depends on the inputs or time.
+- `parametricR1`: If `true`, the `R1` field of the returned filter, `Bw*R1*Bw'`, is a function of `(x,u,p,t)`, otherwise a constant matrix that is evaluated in the same way.
+- `parametricR2`: If `true`, the `R2` field of the returned filter, `R2 + Dw*R1*Dw'`, is a function of `(x,u,p,t)`, otherwise a constant matrix that is evaluated in the same way.
 - `tuplify`: If `true`, the parameter vector `p` is returned as a tuple instead of an array. The argument has no effect if `split = true`, or if `init = true`. This can improve performance for filters with a small number of parameters of heterogeneous types.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, see [`StateEstimationProblem`](@ref).
 - `kwargs`: Additional keyword arguments passed to `mtkcompile`.
@@ -895,19 +968,6 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     if !split && any(M -> _contains_operation(op -> op isa ModelingToolkit.Initial, M), mats)
         throw(ArgumentError("The matrices depend on the initial value of a variable, `Initial(x)`, which requires `split = true`."))
     end
-    constantA = !has_vars(A)
-    constantB = !has_vars(B)
-    constantC = !has_vars(C)
-    constantD = !has_vars(D)
-    constantBw = !has_vars(Bw)
-    constantDw = !has_vars(Dw)
-    parametricA || constantA || error("parametricA=false but A depends on (x,u,p,t), A = $(A)")
-    parametricB || constantB || error("parametricB=false but B depends on (x,u,p,t), B = $(B)")
-    parametricC || constantC || error("parametricC=false but C depends on (x,u,p,t), C = $(C)")
-    parametricD || constantD || error("parametricD=false but D depends on (x,u,p,t), D = $(D)")
-    parametricR1 || constantBw || error("parametricR1=false but Bw depends on (x,u,p,t), Bw = $(Bw)")
-    parametricR2 || constantDw || error("parametricR2=false but Dw depends on (x,u,p,t), Dw = $(Dw)")
-
     nx = length(x_sym)
     ny = length(outputs)
     nu = length(inputs)
@@ -981,15 +1041,23 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     t = ModelingToolkit.get_iv(iosys)
     # A function (x, u, p, t) that evaluates the matrix M. The parameter object is of type MTKParameters if split = true
     build(M) = isempty(M) ? Returns(static ? zeros(SMatrix{size(M)...}) : zeros(size(M))) : split ? generate_function(iosys, M, (x_sym,), inputs, ps, t; static) : Symbolics.build_function(M, x_sym, inputs, ps, t; force_SA, expression)[1]
-    Afun = build(A)
-    Bfun = build(B)
+    # A constant matrix, evaluated at the initial state and the parameters if it depends on these
+    depends_on_state = depends_on(Symbolics.SymbolicT[Symbolics.unwrap(xi) for xi in x_sym])
+    depends_on_inputs = depends_on(Symbolics.SymbolicT[Symbolics.unwrap(ui) for ui in inputs])
+    function evaluate(M, name)
+        has_vars(M) || return really_unwrap.(M)
+        time_varying = any(e -> _isin(Symbolics.unwrap(t), ModelingToolkit.get_variables(e)), M) # The variable x(t) is not a function of t in this sense
+        (time_varying || any(depends_on_inputs, M)) && throw(ArgumentError("The matrix $name depends on the inputs or time, which requires `parametric$name = true`, $name = $M"))
+        any(depends_on_state, M) && @warn "The matrix $name depends on the state, and is evaluated at the initial state. Use `parametric$name = true` to obtain a function." M
+        build(M)(x0, zeros(SVector{nu}), p, 0.0)
+    end
     # Build a function that returns the augmented continuous-time matrix [A B; 0 0]
     # numerically; the matrix exponential is then taken at runtime on the numeric matrix.
     # (Calling Base.exp on a Matrix{Num} dispatches to LinearAlgebra's matrix exponential,
     # which only supports Float/Complex element types.)
     # Only build this when discretization is requested -- the symbolic build is wasted
     # work otherwise and can be slow for non-trivial systems.
-    if discretize
+    if discretize && (parametricA || parametricB)
         ABaugfun = build(Num.([A B; zeros(nu, nx+nu)]))
         discABfun = (x,u,p,t) -> Base.exp(Ts * ABaugfun(x,u,p,t))
     end
@@ -1001,10 +1069,10 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
                 ABd[1:nx, 1:nx]
             end
         else
-            A = Afun
+            A = build(A)
         end
     else
-        A = really_unwrap.(A)
+        A = evaluate(A, "A")
     end
     if parametricB
         if discretize
@@ -1013,22 +1081,22 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
                 ABd[1:nx, nx+1:end]
             end
         else
-            B = Bfun
+            B = build(B)
         end
     else
-        B = really_unwrap.(B)
+        B = evaluate(B, "B")
     end
     if parametricC
         Cfun = build(C)
         C = Cfun
     else
-        C = really_unwrap.(C)
+        C = evaluate(C, "C")
     end
     if parametricD
         Dfun = build(D)
         D = Dfun
     else
-        D = really_unwrap.(D)
+        D = evaluate(D, "D")
     end
     Rw = R1 # The covariance matrix of the disturbance inputs
     if parametricR1
@@ -1038,7 +1106,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
             Bwi * Rw * Bwi'
         end
     else
-        Bw = really_unwrap.(Bw)
+        Bw = evaluate(Bw, "R1")
         R1 = Bw * Rw * Bw'
     end
     if parametricR2
@@ -1050,7 +1118,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
             end
         end
     else
-        Dw = really_unwrap.(Dw)
+        Dw = evaluate(Dw, "R2")
         if !iszero(Dw)
             R2 = R2 + Dw * Rw * Dw'
         end
