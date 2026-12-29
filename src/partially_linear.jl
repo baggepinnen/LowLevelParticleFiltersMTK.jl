@@ -239,7 +239,9 @@ end
 
 function _substitute_observed(iosys, exprs)
     subs = Dict{Any,Any}(unwrap(eq.lhs) => eq.rhs for eq in ModelingToolkit.observed(iosys))
+    bound_parameters = ModelingToolkit.bound_parameters(iosys)
     for (k, v) in ModelingToolkit.bindings(iosys)
+        _isin(unwrap(k), bound_parameters) || continue # The bindings of variables are initial values
         v === missing || SymbolicUtils.unwrap_const(unwrap(v)) === missing || (subs[unwrap(k)] = v)
     end
     map(e -> unwrap(Symbolics.fixpoint_sub(e, subs, ModelingToolkit.Initial)), exprs) # The argument of Initial is not substituted
