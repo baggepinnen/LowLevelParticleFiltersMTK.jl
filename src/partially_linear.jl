@@ -30,6 +30,8 @@ struct PartiallyLinearFunction{MT,CT,BT,LT,FT,DT}
     L::LT
     φ::FT
     D::DT # A function if φ = 0 and c = D u, where D depends on parameters only, otherwise nothing
+    constant::Bool # The matrices M, B, L and D consist of numbers
+    depends_on_signals::Bool # M or B depends on inputs or time
 end
 
 (f::PartiallyLinearFunction)(z, u, p, t) = f.M(u, p, t) * z + f.c(u, p, t) + f.B(u, p, t) * f.φ(f.L(u, p, t) * z, u, p, t)
@@ -239,11 +241,12 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_depend
     M = Num[part[1][j] for part in parts, j in eachindex(z)]
     c = Num[part[2] for part in parts]
     generate(ex, args...) = generate_function(iosys, ex, args, u, ps, t; static)
-    D = nothing
+    D, D_symbolic = nothing, Num[]
     if isempty(functions.variables)
         input_matrix = _affine_form(c, u, depends_on(u), s.depends_on_signals)
         if input_matrix !== nothing && all(_is_zero, input_matrix[2])
-            D = generate(input_matrix[1])
+            D_symbolic = input_matrix[1]
+            D = generate(D_symbolic)
         end
         # A nonlinear part that is zero, since the filters require at least one direction
         variable!(s.ζ, zeros(Num, length(z)))
@@ -255,7 +258,8 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_depend
     # result of the filter depends on their order
     order = sortperm([(_is_zero.(row), _number.(row)) for row in s.ζ.expressions])
     L = Num[row[j] for row in s.ζ.expressions[order], j in eachindex(z)]
-    PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables[order]), D)
+    constant = all(e -> isfinite(_number(e)), Iterators.flatten((M, B, L, D_symbolic)))
+    PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables[order]), D, constant, any(s.depends_on_signals, M) || any(s.depends_on_signals, B))
 end
 
 function _substitute_observed(iosys, exprs)
@@ -329,8 +333,9 @@ _orthogonal_component(v, basis) = foldl((v, b) -> v - dot(b, v) * b, [basis; bas
 
 # V with orthonormal columns and T such that L = T*V'. The rows of L are included one by one, in order, by the Gram-Schmidt
 # method, such that V is a differentiable function of L as long as the number of directions is constant. If a row is linearly
-# dependent on the previous rows, but its partial derivatives are not, the directions of these are included
-function _independent_directions(L)
+# dependent on the previous rows, but its partial derivatives are not, the directions of these are included. If the number of
+# directions nxn is provided, directions that do not enter are added if there are fewer
+function _independent_directions(L, nxn = nothing)
     all(M -> all(isfinite, M), _value_and_partials(L)) || throw(ArgumentError("The directions that enter nonlinearly are not finite for the provided parameters."))
     T = float(eltype(L))
     magnitude(v) = maximum(M -> maximum(abs, M), _value_and_partials(reshape(v, 1, :)))
@@ -351,7 +356,16 @@ function _independent_directions(L)
     foreach(row -> include_direction!(Vector{T}(row)), eachrow(L))
     foreach(include_direction!, dependent) # These are constants, and no additional vectors are added
     n = size(L, 2)
-    isempty(basis) && push!(basis, T[i == 1 for i in 1:n]) # At least one direction is required
+    unit_vector(i) = T[i == j for j in 1:n]
+    isempty(basis) && push!(basis, unit_vector(1)) # At least one direction is required
+    if nxn !== nothing
+        length(basis) > nxn && throw(ArgumentError("The number of directions that enter nonlinearly is $(length(basis)) for the parameters `p`, compared to $nxn for the parameters of the filter. Create a new filter using `get_filter(remake(prob; p), DirectionalMUKF; ...)`."))
+        while length(basis) < nxn
+            candidates = [_orthogonal_component(unit_vector(i), basis) for i in 1:n]
+            v = argmax(norm, candidates)
+            push!(basis, v / norm(v))
+        end
+    end
     V = reduce(hcat, basis)
     if L isa StaticMatrix
         V = SMatrix{n,length(basis)}(V)
@@ -380,67 +394,145 @@ _default_weights(n) = n <= 3 ? MerweParams(α = 1.0, β = 0.0, κ = 3.0 - n) : T
 _columns(M::StaticMatrix, ::Val{first}, ::Val{n}) where {first,n} = M[:, StaticArrays.SUnitRange{first,n}()]
 _columns(M, ::Val{first}, ::Val{n}) where {first,n} = M[:, first:first+n-1]
 
+# A value computed from matrices that are functions of (u, p, t). The value for the parameters of the filter is stored, and is used
+# as long as the matrices are the same. This includes parameter objects that are modified in place. The stored value is never
+# modified, the filter can thus be used in several threads
+struct MatrixDependent{M,C,K,V}
+    matrices::M # (u, p, t) -> tuple of matrices
+    compute::C  # Function of the matrices
+    stored_matrices::K
+    value::V
+end
+function MatrixDependent(matrices, compute, u, p, t)
+    stored_matrices = matrices(u, p, t)
+    MatrixDependent(matrices, compute, stored_matrices, compute(stored_matrices...))
+end
+function (f::MatrixDependent)(u, p, t)
+    matrices = f.matrices(u, p, t)
+    _identical(matrices, f.stored_matrices) ? f.value : _compute(f, matrices, f.stored_matrices)
+end
+(f::MatrixDependent)(x, u, p, t) = f(u, p, t)
+Base.size(f::MatrixDependent, args...) = size(f.value, args...)
+
+# The type of the result is known if the types of the matrices are the same, in contrast to, e.g., parameters of type ForwardDiff.Dual
+_compute(f::MatrixDependent{<:Any,<:Any,K,V}, matrices::K, ::K) where {K,V} = f.compute(matrices...)::V
+_compute(f, matrices, stored_matrices) = f.compute(matrices...)
+
+# Partial derivatives of dual numbers are included in the comparison
+_identical(a::Tuple, b::Tuple) = all(map(_identical, a, b))
+_identical(a::StaticArray, b::StaticArray) = a === b
+_identical(a::Array, b::Array) = size(a) == size(b) && all(i -> a[i] === b[i], eachindex(a, b))
+
+# The stored value if the matrices do not depend on parameters
+_constant_or_function(f::MatrixDependent, constant) = constant ? f.value : f
+
+# An integrator for partially linear dynamics whose coefficients depend on the parameters
+struct ParametricIntegrator{I<:MatrixDependent}
+    integrator::I # (u, p, t) -> integrator
+end
+(f::ParametricIntegrator)(x, u, p, t, w...) = f.integrator(u, p, t)(x, u, p, t, w...)
+LowLevelParticleFilters.integrator_Ts(f::ParametricIntegrator) = LowLevelParticleFilters.integrator_Ts(f.integrator.value)
+LowLevelParticleFilters.check_integrator(f::ParametricIntegrator, args...) = LowLevelParticleFilters.check_integrator(f.integrator.value, args...)
+LowLevelParticleFilters.evaluate_integrator(f::ParametricIntegrator, augmented::Val, u, p, t) = LowLevelParticleFilters.evaluate_integrator(f.integrator(u, p, t), augmented, u, p, t)
+
 function _measurement_model(prob, model, p)
-    (; nx, nu, ny) = prob
+    (; nu, ny) = prob
     f = model.outputs
     u0 = zeros(SVector{nu})
-    if f.D !== nothing
-        D = nu == 0 ? 0 : f.D(u0, p, 0.0)
-        return LinearMeasurementModel(f.M(u0, p, 0.0), D, prob.dg.Σ; ny)
+    function parametric(matrix)
+        f.constant ? matrix(u0, p, 0.0) : (x, u, p, t) -> matrix(u, p, t)
     end
-    V, _ = _independent_directions(f.L(u0, p, 0.0))
+    if f.D !== nothing
+        return LinearMeasurementModel(parametric(f.M), nu == 0 ? 0 : parametric(f.D), prob.dg.Σ; ny)
+    end
+    nxn = size(_independent_directions(f.L(u0, p, 0.0))[1], 2)
+    V = MatrixDependent((u, p, t) -> (f.L(u, p, t),), L -> _independent_directions(L, nxn)[1], u0, p, 0.0)
     # The Jacobian is only used along directions that enter linearly
-    LowLevelParticleFilters.DirectionalMeasurementModel(prob.g, prob.dg.Σ; ny, V, Cjac = (x, u, p, t) -> f.M(u, p, t), weight_params = _default_weights(size(V, 2)))
+    LowLevelParticleFilters.DirectionalMeasurementModel(prob.g, prob.dg.Σ; ny, V = _constant_or_function(V, f.constant), Cjac = parametric(f.M), weight_params = _default_weights(nxn))
 end
 
 """
-    get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
+    get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, nominal = nothing, p = prob.p, kwargs...)
 
 Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that uses sigma points only along the directions of the state space that enter the dynamics nonlinearly. The directions are determined from the equations of the model, see [`partially_linear_model`](@ref LowLevelParticleFiltersMTK.partially_linear_model). The filter can be used in the same way as the `UnscentedKalmanFilter`, and requires fewer evaluations of the dynamics if the dimension of the nonlinear part of the model is smaller than that of the state and the disturbance inputs, see [`nonlinear_dimensions`](@ref LowLevelParticleFiltersMTK.nonlinear_dimensions). An `UnsupportedModelError` is thrown for models for which the structure cannot be determined, such as models with algebraic equations.
 
 # Discretization
 - By default, the discretized dynamics `prob.f` are used, i.e., the same dynamics as for the other filters. The number of directions is that of the continuous-time dynamics, and the directions are computed for the center of the sample interval, which is an approximation intended for accurate discretization methods, such as `SeeToDee.Rk4`. The neglected part of the nonlinearity in general decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics, and is taken into account by linearization, using the Jacobian of the dynamics.
 - `discretization`: An integrator for partially linear dynamics that preserves the number of nonlinear directions, `SeeToDee.StrangSplitting` or `SeeToDee.ExponentialEuler`. This makes the propagation consistent with the discretized dynamics, and no Jacobian is computed. In general, any function `discretization(φ, A, B, V, Ts; c, Bw, W)` that returns dynamics that can be passed to `DirectionalMUKF` without the argument `V`.
-- `input_dependent_A`: Include products of state variables and functions of inputs or time in the linear part. This may reduce the number of sigma points, but the matrix exponential is computed in each time step. Only used together with `discretization`.
-- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones if the default discretization is used, e.g., computed by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
+- `input_dependent_A`: Include products of state variables and functions of inputs or time in the linear part, which may reduce the number of sigma points. With `StrangSplitting` and `ExponentialEuler`, these products are then integrated exactly for a constant input, while the matrix exponential is computed in each time step if a matrix depends on inputs or time.
+- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones, or a function `V(x, u, p, t)` that returns such a matrix, e.g., if different nonlinearities are active for different inputs. A matrix can be computed by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization, which requires the Jacobian of the discretized dynamics, also if `discretization` is provided.
+- `nominal`: A named tuple `(; x, u)` with a state, in the order of `prob.state`, and an input. The linearization of ``φ`` at this point is included in the linear part of the model, and the value of ``φ`` for the nominal state and the current input is included in ``c``. The continuous-time dynamics and the directions are not affected, but the error of `StrangSplitting` and `ExponentialEuler` is reduced close to the nominal point, in particular if ``φ`` contains stiff or large and nearly constant terms. The time per step increases, since ``φ`` is evaluated twice at each point. The linearization is computed for the parameters `p` when the filter is created. Only used together with `discretization`.
 
-The matrices of the linear part, and the directions, are computed from the parameters `p` when the filter is created. To change the parameters, create a new filter, e.g., `get_filter(remake(prob; p), DirectionalMUKF; ...)`. The symbolic analysis is performed only once for each problem.
+# Parameters
+The matrices of the linear part, and the directions, are computed from the parameters `p` when the filter is created. If other parameters are passed to, e.g., `forward_trajectory` or `predict!`, or if the parameter object is modified in place, they are computed again in each time step, which increases the execution time. It is more efficient to create a new filter, e.g., `get_filter(remake(prob; p), DirectionalMUKF; ...)`, for which the symbolic analysis is not repeated. This is required if the number of directions is larger for the new parameters, an error is otherwise thrown.
 
 # Other options
 Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`. Otherwise, a `DirectionalMeasurementModel` is used. The default `weight_params` of the unscented transform represent the second and fourth moments of a Gaussian distribution along the axes in which the sigma points are placed if the number of directions is at most three, and are otherwise equal. `kwargs` are passed to the filter constructor.
 """
-function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
-    input_dependent_A && discretization === nothing && throw(ArgumentError("input_dependent_A requires the argument discretization."))
-    V === nothing || discretization === nothing || throw(ArgumentError("The argument V must be omitted if discretization is provided, since the directions are computed by the integrator."))
+function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, nominal = nothing, p = prob.p, kwargs...)
+    nominal === nothing || discretization !== nothing || throw(ArgumentError("nominal requires the argument discretization."))
     (; nx, nu, nw, Ts) = prob
     model = partially_linear_model(prob; input_dependent_A)
     f = model.dynamics
     u0 = zeros(SVector{nu})
-    xcols(M) = _columns(M, Val(1), Val(nx))
-    wcols(M) = _columns(M, Val(nx + 1), Val(nw))
-    Vc, T = _independent_directions(f.L(u0, p, 0.0))
+    weights(V) = _default_weights(size(V isa Union{AbstractMatrix,MatrixDependent} ? V : V(mean(prob.d0), u0, p, 0.0), 2))
     common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p), names = SignalNames(prob.names, "DirectionalMUKF"))
+    nxn = V === nothing || discretization !== nothing ? size(_independent_directions(f.L(u0, p, 0.0))[1], 2) : nothing
     if discretization === nothing
         if V === nothing
-            # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
-            # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
-            M = f.M(u0, p, 0.0)
-            V = Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
+            Vc = MatrixDependent((u, p, t) -> (f.L(u, p, t),), L -> _independent_directions(L, nxn)[1], u0, p, 0.0)
+            V = _constant_or_function(MatrixDependent((u, p, t) -> (f.M(u, p, t), Vc(u, p, t)), _center_directions(Val(nx), Ts), u0, p, 0.0), f.constant)
         end
-        return DirectionalMUKF{false,true}(; dynamics = prob.f, V, weight_params = _default_weights(size(V, 2)), common..., kwargs...)
+        return DirectionalMUKF{false,true}(; dynamics = prob.f, V, weight_params = weights(V), common..., kwargs...)
     end
-    if input_dependent_A
-        A = (u, p, t) -> xcols(f.M(u, p, t))
-        B = f.B
-        Bw = (u, p, t) -> wcols(f.M(u, p, t))
-    else
-        M = f.M(u0, p, 0.0)
-        A, B, Bw = xcols(M), f.B(u0, p, 0.0), wcols(M)
+    integrator = _integrator(discretization, f, nxn, Val(nx), Val(nx + 1), Val(nw), Ts, nominal, u0, p)
+    V === nothing && return DirectionalMUKF{false,true}(; dynamics = integrator, weight_params = _default_weights(nxn), common..., kwargs...)
+    # The directions are not those of the integrator, which is then treated as any other function
+    dynamics(x, u, p, t, w...) = integrator(x, u, p, t, w...)
+    DirectionalMUKF{false,true}(; dynamics, V, weight_params = weights(V), common..., kwargs...)
+end
+
+# The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
+# state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
+function _center_directions(nx, Ts)
+    xcols(M) = _columns(M, Val(1), nx)
+    (M, Vc) -> Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
+end
+
+# The dimensions are of type Val, such that the types of the matrices are known in the functions below
+function _integrator(discretization, f, nxn, nx::Val, first_w::Val, nw::Val, Ts, nominal, u0, p)
+    xcols(M) = _columns(M, Val(1), nx)
+    wcols(M) = _columns(M, first_w, nw)
+    (; linear, c, φ) = _split_nonlinear(f, nominal, p)
+    function create(L, matrices...)
+        Vc, T = _independent_directions(L, nxn)
+        A, B, Bw = if isempty(matrices)
+            (u, p, t) -> xcols(linear(f.M(u, p, t), f.B(u, p, t), L)), f.B, (u, p, t) -> wcols(linear(f.M(u, p, t), f.B(u, p, t), L))
+        else
+            M, B0 = matrices
+            M = linear(M, B0, L)
+            xcols(M), B0, wcols(M)
+        end
+        Vt = Vc'
+        discretization((xn, u, p, t) -> φ(T * xn, u, p, t), A, B, xcols(Vt)', Ts; c, Bw, W = wcols(Vt)') # xn = V'*[x; w]
     end
-    φ(xn, u, p, t) = f.φ(T * xn, u, p, t) # xn = V'*[x; w]
-    Vt = Vc'
-    dynamics = discretization(φ, A, B, xcols(Vt)', Ts; f.c, Bw, W = wcols(Vt)')
-    DirectionalMUKF{false,true}(; dynamics, weight_params = _default_weights(size(Vc, 2)), common..., kwargs...)
+    matrices = f.depends_on_signals ? (u, p, t) -> (f.L(u, p, t),) : (u, p, t) -> (f.L(u, p, t), f.M(u, p, t), f.B(u, p, t))
+    integrator = MatrixDependent(matrices, create, u0, p, 0.0)
+    f.constant ? integrator.value : ParametricIntegrator(integrator)
+end
+
+# The linear part M z = linear(M, B, L) z, the offset c and the function φ. The linearization of φ at a nominal point is moved to the
+# linear part and the offset if such a point is provided. The sum is the same for any value of the constants ζ0 and J
+_split_nonlinear(f, ::Nothing, p) = (; linear = (M, B, L) -> M, f.c, f.φ)
+function _split_nonlinear(f, nominal, p)
+    (; x, u) = nominal
+    L = f.L(u, p, 0.0)
+    ζ0 = L * vcat(x, zeros(SVector{size(L, 2) - length(x)}))
+    J = ForwardDiff.jacobian(ζ -> f.φ(ζ, u, p, 0.0), ζ0)
+    linear(M, B, L) = M + B * (J * L)
+    c(u, p, t) = f.c(u, p, t) + f.B(u, p, t) * (f.φ(ζ0, u, p, t) - J * ζ0)
+    φ(ζ, u, p, t) = f.φ(ζ, u, p, t) - f.φ(ζ0, u, p, t) - J * (ζ - ζ0)
+    (; linear, c, φ)
 end
 
 function propagate_distribution(f, kf::DirectionalMUKF, x, args...; kwargs...)
