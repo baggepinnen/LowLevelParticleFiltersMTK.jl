@@ -20,7 +20,9 @@ Base.showerror(io::IO, e::UnsupportedModelError) = print(io, "UnsupportedModelEr
 
 unsupported(reason) = throw(UnsupportedModelError(reason))
 
-# Functions (z, u, p, t) and (u, p, t) that evaluate the terms of h(z, u, p, t) = M z + c + B φ(L z, u, p, t)
+# The function h(z, u, p, t) = M z + c(u, p, t) + B φ(L z, u, p, t), where z = [x; w] for the dynamics, with M = [A Bw], and z = x for
+# the outputs. The rows of L span the directions that enter nonlinearly. All fields but D are functions, φ(ζ, u, p, t) with ζ = L z, and
+# (u, p, t) for the others
 struct PartiallyLinearFunction{MT,CT,BT,LT,FT,DT}
     M::MT
     c::CT
@@ -32,8 +34,7 @@ end
 
 (f::PartiallyLinearFunction)(z, u, p, t) = f.M(u, p, t) * z + f.c(u, p, t) + f.B(u, p, t) * f.φ(f.L(u, p, t) * z, u, p, t)
 
-_unwrap(e) = Symbolics.unwrap(e)
-_is_zero(e) = isequal(SymbolicUtils.unwrap_const(_unwrap(e)), 0)
+_is_zero(e) = isequal(SymbolicUtils.unwrap_const(unwrap(e)), 0)
 
 # Whether a predicate holds for any subexpression. The result is stored for each subexpression, since they may be shared
 struct AnySubexpression{F} <: Function
@@ -42,7 +43,7 @@ struct AnySubexpression{F} <: Function
 end
 AnySubexpression(predicate) = AnySubexpression(predicate, Dict{Any,Bool}())
 function (s::AnySubexpression)(e)
-    e = SymbolicUtils.unwrap_const(_unwrap(e))
+    e = SymbolicUtils.unwrap_const(unwrap(e))
     e isa AbstractArray && return any(s, e)
     e isa Symbolics.SymbolicT || return false
     get!(s.results, e) do
@@ -81,7 +82,7 @@ end
 end
 
 function _solution(A, b)
-    args = Symbolics.SArgsT(_unwrap.([vec(A); b]))
+    args = Symbolics.SArgsT(unwrap.([vec(A); b]))
     Symbolics.STerm(solve_linear_system, args; type = Vector{Real}, shape = SymbolicUtils.ShapeVecT((1:length(b),)))
 end
 _is_call(e, op) = e isa Symbolics.SymbolicT && SymbolicUtils.iscall(e) && SymbolicUtils.operation(e) === op
@@ -91,7 +92,7 @@ _is_solution_element(e) = _is_call(e, getindex) && _is_call(SymbolicUtils.argume
 Replace the linear systems of equations that `mtkcompile` solves numerically as a part of the dynamics (`inline_linear_sccs = true`). Elements of a solution appear as `getindex(safe_ldiv(A, b), i)`, where `A` and `b` are written to work arrays. These are replaced by calls to `solve_linear_system` with the elements of `A` and `b` as arguments.
 """
 function replace_linear_solves(e, results)
-    e = _unwrap(e)
+    e = unwrap(e)
     e isa Symbolics.SymbolicT && SymbolicUtils.iscall(e) || return e
     get!(results, e) do
         op, args = SymbolicUtils.operation(e), SymbolicUtils.arguments(e)
@@ -109,7 +110,7 @@ end
 
 # A, b such that exprs = A*variables + b, or nothing if the expressions are not affine or if excluded(a) for any element a of A
 function _affine_form(exprs, variables, depends, excluded)
-    A, b, isaffine = Symbolics.linear_expansion(_unwrap.(exprs), variables; get_linear_expander_of = v -> Symbolics.LinearExpander(v; strict = true))
+    A, b, isaffine = Symbolics.linear_expansion(unwrap.(exprs), variables; get_linear_expander_of = v -> Symbolics.LinearExpander(v; strict = true))
     isaffine && !any(excluded, A) && !any(depends, b) ? (Num.(A), Num.(b)) : nothing
 end
 
@@ -130,7 +131,7 @@ function variable!(d::Definitions, e)
 end
 
 struct Extraction
-    z::Vector{Symbolics.SymbolicT}
+    z::Vector{Symbolics.SymbolicT}    # [x; w] for the dynamics, x for the outputs
     depends_on_z::AnySubexpression
     depends_on_signals::AnySubexpression # Inputs and time
     ζ::Definitions{Vector{Num}}       # ζ = L z, defined by the rows of L
@@ -143,7 +144,7 @@ end
 Decompose `e = row'z + offset + nonlinear`, where `offset` does not depend on `z`, and `nonlinear` depends on `z` through `s.ζ` only. Terms with coefficients for which `excluded` returns `true` are included in `nonlinear`. If `functions` are provided, the nonlinear terms are added to `functions`, and `nonlinear` is a linear combination of the corresponding variables.
 """
 function extract!(s::Extraction, e, excluded = s.depends_on_signals, functions = nothing)
-    e = _unwrap(e)
+    e = unwrap(e)
     get!(() -> _extract!(s, e, excluded, functions), s.extracted, (e, functions === nothing))
 end
 function _extract!(s, e, excluded, functions)
@@ -174,7 +175,7 @@ function _extract!(s, e, excluded, functions)
         factor = op((i == k[1] ? 1 : Num(a) for (i, a) in enumerate(args))...)
         excluded(factor) || return map(a -> factor .* a, extract!(s, args[k[1]], excluded, functions))
     end
-    term = Num(SymbolicUtils.maketerm(typeof(e), op, [s.depends_on_z(a) ? _unwrap(replace_affine!(s, a)) : a for a in args], nothing))
+    term = Num(SymbolicUtils.maketerm(typeof(e), op, [s.depends_on_z(a) ? unwrap(replace_affine!(s, a)) : a for a in args], nothing))
     row, Num(0), functions === nothing ? term : variable!(functions, term)
 end
 
@@ -204,17 +205,17 @@ function PartiallyLinearFunction(exprs, z, u, ps, t; static, input_dependent = f
         variable!(s.ζ, zeros(Num, length(z)))
         variable!(functions, Num(0))
     end
-    B, _ = _affine_form([part[3] for part in parts], _unwrap.(functions.variables), Returns(false), Returns(false))
+    B, _ = _affine_form([part[3] for part in parts], unwrap.(functions.variables), Returns(false), Returns(false))
     L = Num[row[j] for row in s.ζ.expressions, j in eachindex(z)]
     PartiallyLinearFunction(generate(M), generate(c), generate(B), generate(L), generate(functions.expressions, s.ζ.variables), D)
 end
 
 function _substitute_observed(iosys, exprs)
-    subs = Dict{Any,Any}(_unwrap(eq.lhs) => eq.rhs for eq in ModelingToolkit.observed(iosys))
+    subs = Dict{Any,Any}(unwrap(eq.lhs) => eq.rhs for eq in ModelingToolkit.observed(iosys))
     for (k, v) in ModelingToolkit.bindings(iosys)
-        v === missing || SymbolicUtils.unwrap_const(_unwrap(v)) === missing || (subs[_unwrap(k)] = v)
+        v === missing || SymbolicUtils.unwrap_const(unwrap(v)) === missing || (subs[unwrap(k)] = v)
     end
-    map(e -> _unwrap(Symbolics.fixpoint_sub(e, subs)), exprs)
+    map(e -> unwrap(Symbolics.fixpoint_sub(e, subs)), exprs)
 end
 
 # The outputs as functions of the state, the inputs and the parameters. The filters do not support outputs that depend on the disturbance
@@ -223,7 +224,7 @@ function check_outputs(prob)
         results = Dict{Any,Any}()
         [replace_linear_solves(yi, results) for yi in _substitute_observed(prob.iosys, prob.outputs)]
     end
-    any(depends_on(Symbolics.SymbolicT[_unwrap(wi) for wi in prob.disturbance_inputs]), y) && throw(ArgumentError("The outputs depend on the disturbance inputs, which is not supported by the filters. Introduce a state variable, e.g., a low-pass filter, between the disturbance and the output."))
+    any(depends_on(Symbolics.SymbolicT[unwrap(wi) for wi in prob.disturbance_inputs]), y) && throw(ArgumentError("The outputs depend on the disturbance inputs, which is not supported by the filters. Introduce a state variable, e.g., a low-pass filter, between the disturbance and the output."))
     y
 end
 
@@ -258,9 +259,9 @@ end
 function _partially_linear_model(prob, input_dependent, static)
     (; iosys, na) = prob
     na == 0 || unsupported("The model contains $na algebraic equation(s).")
-    x, u, w = map(v -> Symbolics.SymbolicT[_unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs))
-    t = _unwrap(ModelingToolkit.get_iv(iosys))
-    equations = Dict{Any,Any}(_unwrap(only(SymbolicUtils.arguments(_unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(iosys))
+    x, u, w = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs, prob.disturbance_inputs))
+    t = unwrap(ModelingToolkit.get_iv(iosys))
+    equations = Dict{Any,Any}(unwrap(only(SymbolicUtils.arguments(unwrap(eq.lhs)))) => eq.rhs for eq in ModelingToolkit.full_equations(iosys))
     all(xi -> haskey(equations, xi), x) || unsupported("The equations of the model are not on explicit form.")
     results = Dict{Any,Any}()
     rhs = [replace_linear_solves(equations[xi], results) for xi in x]
@@ -309,7 +310,7 @@ end
 """
     (; dynamics, outputs) = nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
 
-The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx + prob.nw`, and the second to `x`. The value is 0 for functions that are linear for the parameters `p`. The number of sigma points used by a `DirectionalMUKF` in the prediction is `2max(dynamics, 1) + 1`, since the filter requires at least one direction, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`.
+The number of linearly independent directions that enter nonlinearly in the continuous-time dynamics and in the outputs. The first refers to the vector `[x; w]`, of length `prob.nx + prob.nw`, and the second to `x`. The value is 0 for linear functions. Directions that vanish for the parameters `p` are not counted, but a nonlinear term is counted also if its coefficient is zero, such as `a*sin(x)` with `a = 0`. The number of sigma points used by a `DirectionalMUKF` in the prediction is `2max(dynamics, 1) + 1`, since the filter requires at least one direction, while it is `2(prob.nx + prob.nw) + 1` for the `UnscentedKalmanFilter`.
 """
 function nonlinear_dimensions(prob::StateEstimationProblem; p = prob.p, input_dependent_A = false)
     model = partially_linear_model(prob; input_dependent_A)
@@ -341,7 +342,7 @@ function _measurement_model(prob, model, p)
 end
 
 """
-    get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, p = prob.p, kwargs...)
+    get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
 
 Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that uses sigma points only along the directions of the state space that enter the dynamics nonlinearly. The directions are determined from the equations of the model, see [`partially_linear_model`](@ref LowLevelParticleFiltersMTK.partially_linear_model). The filter can be used in the same way as the `UnscentedKalmanFilter`, and requires fewer evaluations of the dynamics if the dimension of the nonlinear part of the model is smaller than that of the state and the disturbance inputs, see [`nonlinear_dimensions`](@ref LowLevelParticleFiltersMTK.nonlinear_dimensions). An `UnsupportedModelError` is thrown for models for which the structure cannot be determined, such as models with algebraic equations.
 
@@ -349,29 +350,32 @@ Instantiate a `DirectionalMUKF`, a variant of the unscented Kalman filter that u
 - By default, the discretized dynamics `prob.f` are used, i.e., the same dynamics as for the other filters. The number of directions is that of the continuous-time dynamics, and the directions are computed for the center of the sample interval, which is an approximation intended for accurate discretization methods, such as `SeeToDee.Rk4`. The neglected part of the nonlinearity decreases quadratically with the sample interval if this is small compared to the time constants of the dynamics, and is taken into account by linearization, using the Jacobian of the dynamics.
 - `discretization`: An integrator for partially linear dynamics that preserves the number of nonlinear directions, `SeeToDee.StrangSplitting` or `SeeToDee.ExponentialEuler`. This makes the propagation consistent with the discretized dynamics, and no Jacobian is computed. In general, any function `discretization(φ, A, B, V, Ts; c, Bw, W)` that returns dynamics that can be passed to `DirectionalMUKF` without the argument `V`.
 - `input_dependent_A`: Include products of state variables and functions of inputs or time in the linear part. This may reduce the number of sigma points, but the matrix exponential is computed in each time step. Only used together with `discretization`.
+- `V`: A matrix of size `(nx + nw) × nxn` with directions of `[x; w]` that replace the computed ones if the default discretization is used, e.g., computed by `estimate_nonlinear_directions` from the solution of an `UnscentedKalmanFilter` or a `DirectionalMUKF`. The solution of an `ExtendedKalmanFilter` results in directions of `x` only. The remaining part of the nonlinearity is taken into account by linearization.
 
 The matrices of the linear part, and the directions, are computed from the parameters `p` when the filter is created. To change the parameters, create a new filter, e.g., `get_filter(remake(prob; p), DirectionalMUKF; ...)`. The symbolic analysis is performed only once for each problem.
 
 # Other options
 Outputs that are linear in the state and the inputs result in a `LinearMeasurementModel`. Otherwise, a `DirectionalMeasurementModel` is used. The default `weight_params` of the unscented transform represent the second and fourth moments of a Gaussian distribution along the axes in which the sigma points are placed if the number of directions is at most three, and are otherwise equal. `kwargs` are passed to the filter constructor.
 """
-function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, p = prob.p, kwargs...)
+function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discretization = nothing, input_dependent_A = false, V = nothing, p = prob.p, kwargs...)
     input_dependent_A && discretization === nothing && throw(ArgumentError("input_dependent_A requires the argument discretization."))
+    V === nothing || discretization === nothing || throw(ArgumentError("The argument V must be omitted if discretization is provided, since the directions are computed by the integrator."))
     (; nx, nu, nw, Ts) = prob
     model = partially_linear_model(prob; input_dependent_A)
     f = model.dynamics
     u0 = zeros(SVector{nu})
     xcols(M) = _columns(M, Val(1), Val(nx))
     wcols(M) = _columns(M, Val(nx + 1), Val(nw))
-    V, T = _independent_directions(f.L(u0, p, 0.0))
-    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p),
-        weight_params = _default_weights(size(V, 2)), names = SignalNames(prob.names, "DirectionalMUKF"))
+    Vc, T = _independent_directions(f.L(u0, p, 0.0))
+    common = (; measurement_model = _measurement_model(prob, model, p), R1 = prob.df.Σ, prob.d0, nu, Ts, p = copy_work_arrays(p), names = SignalNames(prob.names, "DirectionalMUKF"))
     if discretization === nothing
-        # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'V, where A includes the noise as a constant
-        # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
-        M = f.M(u0, p, 0.0)
-        V = V + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(V')'))
-        return DirectionalMUKF{false,true}(; dynamics = prob.f, V, common..., kwargs...)
+        if V === nothing
+            # The directions of the discrete-time dynamics are approximated by exp(A*Ts/2)'Vc, where A includes the noise as a constant
+            # state. An implicit approximation of the matrix exponential is used, which supports parameters of type ForwardDiff.Dual
+            M = f.M(u0, p, 0.0)
+            V = Vc + Ts/2*(M' * ((I - Ts/2*xcols(M)') \ xcols(Vc')'))
+        end
+        return DirectionalMUKF{false,true}(; dynamics = prob.f, V, weight_params = _default_weights(size(V, 2)), common..., kwargs...)
     end
     if input_dependent_A
         A = (u, p, t) -> xcols(f.M(u, p, t))
@@ -381,10 +385,10 @@ function get_filter(prob::StateEstimationProblem, ::Type{DirectionalMUKF}; discr
         M = f.M(u0, p, 0.0)
         A, B, Bw = xcols(M), f.B(u0, p, 0.0), wcols(M)
     end
-    φ(z, u, p, t) = f.φ(T * z, u, p, t)
-    Vt = V'
+    φ(xn, u, p, t) = f.φ(T * xn, u, p, t) # xn = V'*[x; w]
+    Vt = Vc'
     dynamics = discretization(φ, A, B, xcols(Vt)', Ts; f.c, Bw, W = wcols(Vt)')
-    DirectionalMUKF{false,true}(; dynamics, common..., kwargs...)
+    DirectionalMUKF{false,true}(; dynamics, weight_params = _default_weights(size(Vc, 2)), common..., kwargs...)
 end
 
 function propagate_distribution(f, kf::DirectionalMUKF, x, args...; kwargs...)

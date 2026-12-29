@@ -353,6 +353,17 @@ end
     end
     @test neglected(0.01) < 0.01
     @test log2(neglected(0.01)/neglected(0.005)) ≈ 2 atol = 0.2
+
+    # Directions provided by the user
+    ukf = get_filter(prob, UnscentedKalmanFilter)
+    y = simulate(ukf, inputs)[3]
+    ref = forward_trajectory(ukf, inputs, y)
+    V = estimate_nonlinear_directions(ref; nxn = 3).V
+    kf = get_filter(prob, DirectionalMUKF; V)
+    @test kf.V == V
+    @test kf.weight_params == LowLevelParticleFiltersMTK._default_weights(3)
+    @test forward_trajectory(kf, inputs, y).ll ≈ ref.ll rtol = 0.01
+    @test_throws ArgumentError get_filter(prob, DirectionalMUKF; V, discretization = SeeToDee.StrangSplitting)
 end
 
 @testset "parameters" begin

@@ -2,6 +2,7 @@ module LowLevelParticleFiltersMTK
 
 
 using ModelingToolkit, Symbolics
+using Symbolics: unwrap
 using LowLevelParticleFilters
 using LowLevelParticleFilters: SimpleMvNormal, AbstractKalmanFilter, DAEUnscentedKalmanFilter, DirectionalMUKF, TrivialParams, MerweParams, SignalNames
 using MonteCarloMeasurements
