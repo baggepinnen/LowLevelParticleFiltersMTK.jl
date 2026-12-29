@@ -83,7 +83,7 @@ A structure representing a state-estimation problem.
 - `init`: If `true`, the initial state is computed using an initialization problem. If `false`, the initial state is computed using the `get_u0` function.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem`/`ODEProblem` construction, default matches MTK's `true`.
 - `static`: If `true` (default), static arrays are used for the state and the covariance matrix, and the output function `prob.g` returns an `SVector` if the covariance matrix of `dg` is a static array or the number of outputs is at most $(MAX_STATIC_OUTPUTS). Otherwise, or if there are no outputs, `prob.g` returns a `Vector`. Use `static = false` for models with a large state dimension, for which the compilation time with static arrays is long.
-- `split`: If `false` (default), the parameter object `prob.p` is a tuple in which the first entries are the values of `prob.ps`, possibly followed by additional entries, such as initial values. If `true`, it is of type `ModelingToolkit.MTKParameters`, which is required for models with struct-valued parameters, for models in which the dynamics or the outputs depend on the initial value of a variable, `Initial(x)`, and for models with array-valued parameters unless `init = true`.
+- `split`: If `true` (default), the parameter object `prob.p` is of type `ModelingToolkit.MTKParameters`. Numeric parameters without a declared type are stored as floating-point numbers. If `false`, it is a tuple in which the first entries are the values of `prob.ps`, possibly followed by additional entries, such as initial values. All model parameters must then be scalar numbers, with the exception of vector-valued parameters if `init = true`, and the dynamics and the outputs must not depend on the initial value of a variable, `Initial(x)`. Use [`parameter_setter`](@ref) and [`get_parameters`](@ref) to access the parameters independently of the type of `prob.p`. The option has no effect if `model` is already compiled, the value passed to `mtkcompile` is then used.
 - `inline_linear_sccs`: If `true` (default), algebraic equations that are linear in the algebraic variables, e.g., accelerations determined by a mass matrix, are solved as a part of the dynamics. The corresponding variables are then not a part of the state. This can fail for models with nonlinear algebraic equations, for which ModelingToolkit may report a cycle in the equations. If `false`, these equations may remain as algebraic equations, which requires a filter that supports them, such as the `DAEUnscentedKalmanFilter`. The option has no effect if `model` is already compiled, or if the keyword argument `reassemble_alg` of `mtkcompile` is provided.
 - `xscalemap`: A dictionary mapping state variables to scaling factors. This is used to scale the state variables during integration to improve numerical stability. If a variable is not provided, it is assumed to have a scaling factor of 1.0. If provided, `discretization` is a function with signature `discretization(f_cont, Ts, x_inds, alg_inds, nu, scale_x)` where `scale_x` is a vector of scaling factors for the state variables.
 
@@ -97,7 +97,7 @@ sol       = StateEstimationSolution(filtersol, prob)   # Package into higher-lev
 plot(sol, idxs=[prob.state; prob.outputs; prob.inputs]) # Plot the solution
 ```
 """
-function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = false, simplify=false, force_SA=true, inline_linear_sccs = true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
+function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, discretization, Ts, df, dg, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=false, force_SA=true, inline_linear_sccs = true, xscalemap = nothing, warn_initialize_determined=true, kwargs...)
 
     # We always generate two versions of the dynamics function, the difference between them is that one has a signature augmented with disturbance inputs w, f(x,u,p,t,w), and the other does not, f(x,u,p,t).
     # The particular filter used for estimation dictates which version of the dynamics function will be used.
@@ -157,7 +157,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     end
     op = merge(inputmap, op, pmap, Dict(k => 0.0 for k in keys(work_arrays)))
     if init
-        initprob = ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined)
+        initprob = require_split(() -> ModelingToolkit.InitializationProblem(iosys, 0.0, op; warn_initialize_determined), iosys)
         initsol = solve(initprob)
         # Read parameters from the solution, not the problem: initialization may solve
         # for parameter values, in which case initprob.ps[p] returns the pre-solve guess.
@@ -169,7 +169,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
         end
         x0 = SVector{nx}(initsol[x_sym])
     else
-        prob = ModelingToolkit.ODEProblem(iosys, op, (0.0, Ts); warn_initialize_determined)
+        prob = require_split(() -> ModelingToolkit.ODEProblem(iosys, op, (0.0, Ts); warn_initialize_determined), iosys)
         x0 = SVector{nx}(prob.u0)
         p0 = prob.p
         # x0 = SVector{nx}(ModelingToolkit.get_u0(iosys, op))
@@ -208,6 +208,17 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     check_initial_values(f_cont.fa, prob, "dynamics") # Includes the terms that are zero without disturbances
     check_initial_values(g.f, prob, "outputs")
     prob
+end
+
+# Call f(). ModelingToolkit throws errors that do not indicate the cause if a parameter is not a scalar number and split = false
+function require_split(f, iosys)
+    try
+        f()
+    catch e
+        ps = ModelingToolkit.is_split(iosys) ? [] : filter(p -> !(SymbolicUtils.symtype(Symbolics.unwrap(p)) <: Number), parameters(iosys))
+        isempty(ps) && rethrow()
+        throw(ArgumentError("The parameters $(join(ps, ", ")) are not scalar numbers, which requires `split = true`. If the model is already compiled, `split = true` must also be passed to `mtkcompile`. The original error is: $(sprint(showerror, e))"))
+    end
 end
 
 # Array that the generated code writes to when a linear system of equations is solved. Each filter has its own work arrays, such

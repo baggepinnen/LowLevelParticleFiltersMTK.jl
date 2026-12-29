@@ -199,7 +199,7 @@ end
         pmap = Dict(cps.a => 3.5),
         init = true)
     # Single parameter `a` set via pmap, read back from initsol.ps[a]
-    @test prob_init.p == (3.5,)
+    @test get_parameters(prob_init, cps.a) == [3.5]
 
     # End-to-end: filter should run on the trajectory
     ekf_init = get_filter(prob_init, ExtendedKalmanFilter)

@@ -181,7 +181,7 @@ end
     @test problem(loop, [s.u], [s.y], [s.w]; inline_linear_sccs = false).na > 0
 
     # Each filter has its own work arrays
-    probl = problem(loop, [s.u], [s.y], [s.w])
+    probl = problem(loop, [s.u], [s.y], [s.w]; split = false)
     work_array(kf) = only(filter(q -> q isa LowLevelParticleFiltersMTK.WorkArray && length(q.cache.du) == 9, kf.p))
     for F in (UnscentedKalmanFilter, ExtendedKalmanFilter, DirectionalMUKF)
         @test work_array(get_filter(probl, F)) !== work_array(get_filter(probl, F))
@@ -189,7 +189,7 @@ end
 
     # The parameter object with split = true, outputs that are eliminated by mtkcompile, and samples of such variables
     for init in (false, true)
-        probs = problem(loop, [s.u], [s.y], [s.w]; split = true, init)
+        probs = problem(loop, [s.u], [s.y], [s.w]; init)
         x0 = probs.d0.μ
         @test probs.f_cont(x0, inputs[1], probs.p, 0.1, SA[0.2]) ≈ probl.f_cont(x0, inputs[1], probl.p, 0.1, SA[0.2])
         kfs = [get_filter(probs, UnscentedKalmanFilter) for _ in 1:2]
@@ -471,7 +471,7 @@ evaluate(c::Curve, x) = c.a*x^3
     end
     @named curves = CurveMasses()
     cs = complete(curves)
-    prob1 = problem(masses, [sys.u], [sys.q, sys.y], [sys.w])
+    prob1 = problem(masses, [sys.u], [sys.q, sys.y], [sys.w]; split = false)
     y = simulate(get_filter(prob1, UnscentedKalmanFilter), inputs)[3]
     cost(prob, setter, discretization) = m -> loglik(get_filter(remake(prob; p = setter(m)), DirectionalMUKF; discretization), inputs, y)
     for (model, s) in ((masses, sys), (curves, cs))
@@ -480,7 +480,7 @@ evaluate(c::Curve, x) = c.a*x^3
         @test isequal(only(LowLevelParticleFiltersMTK._substitute_observed(prob2.iosys, [Initial(s.F)])), Initial(s.F))
         @test nonlinear_dimensions(prob2) == nonlinear_dimensions(prob1)
         setter1 = m -> parameter_setter(prob1, [sys.m])([m])
-        setter2 = m -> ModelingToolkit.setp_oop(prob2.iosys, [s.m])(prob2.p, [m])
+        setter2 = m -> parameter_setter(prob2, [s.m])([m])
         for discretization in (nothing, SeeToDee.StrangSplitting)
             cost1, cost2 = cost(prob1, setter1, discretization), cost(prob2, setter2, discretization)
             @test cost1(1.1) ≈ cost2(1.1) rtol = 1e-10

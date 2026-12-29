@@ -65,6 +65,7 @@ end
         a = 1.0
         q[1:2] = [2.0, 3.0]
         c = 4.0
+        n::Int = 1
     end
     vars = @variables begin
         x(t) = 0.5
@@ -73,7 +74,7 @@ end
         w(t), [disturbance = true, input = true]
     end
     eqs = [
-        D(x) ~ -a*x + q[1]*u + q[2] + c + w
+        D(x) ~ -a*x + q[1]*u + q[2] + n*c + w
         y ~ x
     ]
     System(eqs, t, vars, pars; name)
@@ -86,20 +87,23 @@ dg1 = SimpleMvNormal(SMatrix{1,1}(0.01))
 cord = complete(ordering_model)
 ordvals = Dict(cord.a => 1.1, cord.b => 2.2, cord.c => 3.3)
 
-ordprob(init) = StateEstimationProblem(cord, [cord.u], [cord.y]; disturbance_inputs = [cord.w],
-    df = df1, dg = dg1, discretization = rk4, Ts = 0.1, pmap = ordvals, init, warn_initialize_determined = false)
+ordprob(init; split = true) = StateEstimationProblem(cord, [cord.u], [cord.y]; disturbance_inputs = [cord.w],
+    df = df1, dg = dg1, discretization = rk4, Ts = 0.1, pmap = ordvals, init, split, warn_initialize_determined = false)
 
 @testset "parameter ordering and bound parameters" begin
     @test any(isequal(ModelingToolkit.unwrap(cord.d)), ModelingToolkit.bound_parameters(cord))
     for init in (false, true)
-        prob = ordprob(init)
+        prob = ordprob(init; split = false)
         @test prob.p isa Tuple
         @test length(prob.p) >= length(prob.ps)
         @test collect(prob.p[1:length(prob.ps)]) == [ordvals[s] for s in prob.ps]
-        @test !any(isequal(cord.d), prob.ps)
-        # The bound parameter d = 2a is computed by the generated code
-        x0 = SA[0.5, 0.0]
-        @test prob.f_cont(x0, [0.0], prob.p, 0.0) ≈ [0.0, -1.1*0.5 + 2*1.1]
+        for prob in (prob, ordprob(init))
+            @test get_parameters(prob, prob.ps) == [ordvals[s] for s in prob.ps]
+            @test !any(isequal(cord.d), prob.ps)
+            # The bound parameter d = 2a is computed by the generated code
+            x0 = SA[0.5, 0.0]
+            @test prob.f_cont(x0, [0.0], prob.p, 0.0) ≈ [0.0, -1.1*0.5 + 2*1.1]
+        end
     end
 end
 
@@ -121,7 +125,7 @@ end
     # d0 is reused when the numeric type is unchanged
     prob3 = remake(prob; p = setter([2.0, 4.0]))
     @test prob3.d0 === prob.d0
-    @test prob3.p[1] == 2.0
+    @test get_parameters(prob3, [cord.a, cord.c]) == [2.0, 4.0]
     @test prob3.f === prob.f
 
     # d0 is promoted when p contains dual numbers
@@ -159,7 +163,7 @@ end
 
 @testset "parameter_setter" begin
     for init in (false, true)
-        prob = ordprob(init)
+        prob = ordprob(init; split = false)
         setter = parameter_setter(prob, [cord.c, cord.a])
         p = setter([30.0, 10.0])
         @test p isa Tuple
@@ -187,7 +191,7 @@ end
         @test get_parameters(prob, [cord.a, cord.b, cord.c]) == [1.1, 2.2, 3.3]
     end
 
-    prob = ordprob(false)
+    prob = ordprob(false; split = false)
 
     # Vector-valued parameter object
     probv = remake(prob; p = collect(prob.p))
@@ -202,29 +206,50 @@ end
     @test ForwardDiff.value.(pvd) == pv
 
     # Error cases
-    @test_throws "bound parameter" parameter_setter(prob, [cord.d])
-    @test_throws "is an input" parameter_setter(prob, [cord.u])
-    @test_throws "disturbance input" parameter_setter(prob, [cord.w])
-    @test_throws "state variable" parameter_setter(prob, [cord.x])
-    @test_throws "observed variable" parameter_setter(prob, [cord.y])
-    @test_throws "not completed" parameter_setter(prob, [ordering_model.a])
-    @variables notinmodel
-    @test_throws "was not found" parameter_setter(prob, [notinmodel])
-    @test_throws "more than once" parameter_setter(prob, [cord.a, cord.b, cord.a])
-    @test_throws "length 3" parameter_setter(prob, [cord.a, cord.b])([1.0, 2.0, 3.0])
-    @test_throws "`Tuple` or an `AbstractVector`" parameter_setter(remake(prob; p = (; a = 1.0)), [cord.a])
-    @test_throws ArgumentError parameter_setter(prob, [cord.d])
-    @test_throws ArgumentError get_parameters(prob, [cord.x])
+    for split in (true, false)
+        prob = ordprob(false; split)
+        @test_throws "bound parameter" parameter_setter(prob, [cord.d])
+        @test_throws "is an input" parameter_setter(prob, [cord.u])
+        @test_throws "disturbance input" parameter_setter(prob, [cord.w])
+        @test_throws "state variable" parameter_setter(prob, [cord.x])
+        @test_throws "observed variable" parameter_setter(prob, [cord.y])
+        @test_throws "not completed" parameter_setter(prob, [ordering_model.a])
+        @variables notinmodel
+        @test_throws "was not found" parameter_setter(prob, [notinmodel])
+        @test_throws "more than once" parameter_setter(prob, [cord.a, cord.b, cord.a])
+        @test_throws "length 3" parameter_setter(prob, [cord.a, cord.b])([1.0, 2.0, 3.0])
+        @test_throws "`Tuple` or an `AbstractVector`" parameter_setter(remake(prob; p = (; a = 1.0)), [cord.a])
+        @test_throws ArgumentError parameter_setter(prob, [cord.d])
+        @test_throws ArgumentError get_parameters(prob, [cord.x])
+    end
 
     # Array-valued parameters
     @named array_model = ArraySys()
     carr = complete(array_model)
-    proba = StateEstimationProblem(carr, [carr.u], [carr.y]; disturbance_inputs = [carr.w],
-        df = df1, dg = dg1, discretization = rk4, Ts = 0.1, init = true, warn_initialize_determined = false)
-    @test_throws "array-valued" parameter_setter(proba, [carr.q])
-    @test_throws "element of an array-valued" parameter_setter(proba, [carr.q[1]])
+    arrayprob(; kwargs...) = StateEstimationProblem(carr, [carr.u], [carr.y]; disturbance_inputs = [carr.w],
+        df = df1, dg = dg1, discretization = rk4, Ts = 0.1, warn_initialize_determined = false, kwargs...)
+    @test_throws "`split = true`" arrayprob(split = false)
+    proba = arrayprob(split = false, init = true)
+    @test_throws "split = true" parameter_setter(proba, [carr.q])
+    @test_throws "split = true" parameter_setter(proba, [carr.q[1]])
     settera = parameter_setter(proba, [carr.c])
     @test proba.f_cont(SA[0.5], [1.0], settera([5.0]), 0.0) ≈ [-0.5 + 2.0 + 3.0 + 5.0]
+    @test_throws "more than once" parameter_setter(arrayprob(), [carr.q, carr.q[1]])
+    settern = parameter_setter(arrayprob(), [carr.n])
+    @test settern([2.0]).constant == ([2],)
+    @test_throws "Differentiation" settern([ForwardDiff.Dual(2.0, 1.0)])
+    for init in (false, true)
+        proba = arrayprob(; init)
+        @test get_parameters(proba, [carr.q, carr.c]) == [2.0, 3.0, 4.0]
+        for (syms, θ) in (([carr.q, carr.c], [20.0, 30.0, 40.0]), ([carr.q[2], carr.c, carr.q[1]], [30.0, 40.0, 20.0]))
+            settera = parameter_setter(proba, syms)
+            for θ in (θ, ForwardDiff.Dual.(θ, 1.0))
+                p = @inferred settera(θ)
+                @test ForwardDiff.value.(proba.f_cont(SA[0.5], [1.0], p, 0.0)) ≈ [-0.5 + 20.0 + 30.0 + 40.0]
+            end
+        end
+        @test get_parameters(proba, [carr.q, carr.c]) == [2.0, 3.0, 4.0] # The original parameter object is not mutated
+    end
 end
 
 @named msd_model = MassSpringDamper()
@@ -232,9 +257,9 @@ cmsd = complete(msd_model)
 Ts_msd = 0.05
 θtrue = Dict(cmsd.m => 1.0, cmsd.c => 0.5, cmsd.k => 2.0)
 θnom = Dict(cmsd.m => 1.0, cmsd.c => 0.8, cmsd.k => 1.5)
-msdprob(pmap; df = SimpleMvNormal(SMatrix{1,1}(0.5)), dg = SimpleMvNormal(SMatrix{1,1}(0.01))) =
+msdprob(pmap; df = SimpleMvNormal(SMatrix{1,1}(0.5)), dg = SimpleMvNormal(SMatrix{1,1}(0.01)), split = true) =
     StateEstimationProblem(cmsd, [cmsd.u], [cmsd.y]; disturbance_inputs = [cmsd.w], df, dg,
-        discretization = rk4, Ts = Ts_msd, pmap)
+        discretization = rk4, Ts = Ts_msd, pmap, split)
 
 prob_true = msdprob(θtrue)
 Random.seed!(0)
@@ -256,10 +281,10 @@ prob_msd = msdprob(θnom)
 end
 
 @testset "gradient of log-likelihood w.r.t. parameters" begin
-    prob = prob_msd
-    setter = parameter_setter(prob, [cmsd.c, cmsd.k])
-    θ0 = get_parameters(prob, [cmsd.c, cmsd.k])
-    for F in (UnscentedKalmanFilter, ExtendedKalmanFilter)
+    θsyms = [cmsd.c, cmsd.k]
+    θ0 = get_parameters(prob_msd, θsyms)
+    for F in (UnscentedKalmanFilter, ExtendedKalmanFilter), prob in (prob_msd, msdprob(θnom; split = false))
+        setter = parameter_setter(prob, θsyms)
         cost = θ -> loglik(get_filter(remake(prob; p = setter(θ)), F), u_msd, y_msd)
         g = ForwardDiff.gradient(cost, θ0)
         h = 1e-5
