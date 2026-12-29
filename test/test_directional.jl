@@ -89,6 +89,8 @@ end
 
 sat(x) = clamp(x, -1.0, 1.0)
 @register_symbolic sat(x)
+decay(x) = 10x
+@register_symbolic decay(x)
 norm2(x) = sum(abs2, x)
 @register_symbolic norm2(x::AbstractVector)
 weighted(x, q) = q[1]*x^2 + q[2]*sin(x)
@@ -251,7 +253,7 @@ end
         for discretization in (nothing, SeeToDee.StrangSplitting)
             kf = get_filter(probd, DirectionalMUKF; discretization)
             @test kf.x isa Vector && kf.R isa Matrix
-            discretization === nothing && @test kf.V isa Matrix
+            discretization === nothing && @test kf.V.value isa Matrix
             sys === cart7 && continue
             @test forward_trajectory(kf, inputs, yc).ll ≈ forward_trajectory(get_filter(probs, DirectionalMUKF; discretization), inputs, yc).ll
         end
@@ -350,7 +352,7 @@ end
     # Part of the variation of the Jacobian that is not represented by the directions
     function neglected(Ts)
         probT = problem(masses, [sys.u], [sys.y], [sys.w]; Ts)
-        V = get_filter(probT, DirectionalMUKF).V
+        V = get_filter(probT, DirectionalMUKF).V.value
         Random.seed!(1)
         J(z) = ForwardDiff.jacobian(z -> probT.f(z[SOneTo(4)], SA[1.0], probT.p, 0.0, z[SA[5]]), z)
         J0 = J(zeros(SVector{5}))
@@ -369,7 +371,11 @@ end
     @test kf.V == V
     @test kf.weight_params == LowLevelParticleFiltersMTK._default_weights(3)
     @test forward_trajectory(kf, inputs, y).ll ≈ ref.ll rtol = 0.01
-    @test_throws ArgumentError get_filter(prob, DirectionalMUKF; V, discretization = SeeToDee.StrangSplitting)
+    for kwargs in ((; V, discretization = SeeToDee.StrangSplitting), (; V = (x, u, p, t) -> V))
+        kfV = get_filter(prob, DirectionalMUKF; kwargs...)
+        @test kfV.weight_params == kf.weight_params
+        @test forward_trajectory(kfV, inputs, y).ll ≈ ref.ll rtol = 0.01
+    end
 end
 
 @testset "parameters" begin
@@ -382,6 +388,58 @@ end
         fd = [(cost(θ + 1e-5e) - cost(θ - 1e-5e))/2e-5 for e in eachcol(Matrix(1.0I, 2, 2))]
         @test ForwardDiff.gradient(cost, θ) ≈ fd rtol = 1e-4
     end
+end
+
+@testset "parameters passed to the filter functions" begin
+    pars = @parameters a=0.5 k=1.0 c=1.0
+    @variables x1(t)=1 x2(t)=0 u(t)=0 w(t) y(t) z(t)
+    @named model = System([D(x1) ~ x2, D(x2) ~ -k*sin(x1 + a*x2) + u + w, y ~ c*x1, z ~ sin(x1 + c*x2)], t, [x1, x2, u, w, y, z], pars)
+    s = complete(model)
+    us = inputs[1:50]
+    for output in (s.y, s.z), split in (false, true), static in (true, false)
+        probp = problem(model, [s.u], [output], [s.w]; split, static)
+        set(θ) = split ? ModelingToolkit.setp_oop(probp.iosys, [s.a, s.k, s.c])(probp.p, θ) : parameter_setter(probp, [s.a, s.k, s.c])(θ)
+        p = set([0.2, 3.0, 2.0])
+        ys = [SA[cos(k/10)] for k in eachindex(us)]
+        for discretization in (nothing, SeeToDee.StrangSplitting)
+            kf = get_filter(probp, DirectionalMUKF; discretization)
+            ll = loglik(kf, us, ys)
+            ref = loglik(get_filter(remake(probp; p), DirectionalMUKF; discretization), us, ys)
+            @test ref != ll
+            @test loglik(kf, us, ys, p) ≈ ref
+            @test loglik(kf, us, ys) == ll
+            static && @test allocations(kf, us[1], ys[1]) == 0
+            split || continue
+            kf.p.tunable .= p.tunable # Modification in place
+            @test loglik(kf, us, ys) ≈ ref
+            kf.p.tunable .= set([0.5, 1.0, 1.0]).tunable
+        end
+    end
+    @variables q1(t)=1 q2(t)=0
+    @named model = System([D(q1) ~ sin(q1) + sin(q1 + a*q2) + u + w, D(q2) ~ -q2, y ~ q1], t, [q1, q2, u, w, y], [a])
+    s = complete(model)
+    probp = problem(model, [s.u], [s.y], [s.w])
+    set = parameter_setter(probp, [s.a])
+    for (a1, a2) in ((0.0, 0.5), (0.5, 0.0))
+        kf = get_filter(remake(probp; p = set([a1])), DirectionalMUKF)
+        @test_throws "number of directions" predict!(kf, us[1], set([a2]))
+    end
+end
+
+@testset "nominal point" begin
+    # A stiff linear term that is computed by a registered function
+    @variables x(t)=1 u(t)=0 w(t) y(t)
+    @named model = System([D(x) ~ u - decay(x) - 0.1sin(x) + w, y ~ x], t)
+    s = complete(model)
+    probn = problem(model, [s.u], [s.y], [s.w]; Ts = 1.0)
+    reference = SeeToDee.Rk4(probn.f_cont, 1.0; supersample = 100)
+    for discretization in (SeeToDee.StrangSplitting, SeeToDee.ExponentialEuler)
+        step(nominal) = get_filter(probn, DirectionalMUKF; discretization, nominal).dynamics(SA[0.3], SA[1.0], probn.p, 0.0, SA[0.2])
+        exact = reference(SA[0.3], SA[1.0], probn.p, 0.0, SA[0.2])
+        @test norm(step(nothing) - exact) > 1
+        @test step((; x = SA[0.1], u = SA[1.0])) ≈ exact atol = 1e-3
+    end
+    @test_throws ArgumentError get_filter(probn, DirectionalMUKF; nominal = (; x = SA[0.1], u = SA[1.0]))
 end
 
 @testset "linear model" begin
@@ -441,11 +499,13 @@ end
     @test nonlinear_dimensions(probb; input_dependent_A = true).dynamics == 1
     y = simulate(get_filter(probb, UnscentedKalmanFilter), inputs)[3]
     ref = forward_trajectory(get_filter(probb, UnscentedKalmanFilter), inputs, y)
-    for input_dependent_A in (false, true)
-        kf = get_filter(probb, DirectionalMUKF; discretization = SeeToDee.StrangSplitting, input_dependent_A)
+    for input_dependent_A in (false, true), discretization in (nothing, SeeToDee.StrangSplitting)
+        kf = get_filter(probb, DirectionalMUKF; discretization, input_dependent_A)
         @test forward_trajectory(kf, inputs, y).ll ≈ ref.ll rtol = 0.01
+        discretization === nothing && @test size(kf.V, 2) == (input_dependent_A ? 1 : 2)
+        # SeeToDee allocates memory for functions of the input in version 1.14.0
+        input_dependent_A && discretization !== nothing || @test allocations(kf, inputs[1], SVector{1}(y[1])) == 0
     end
-    @test_throws ArgumentError get_filter(probb, DirectionalMUKF; input_dependent_A = true)
 end
 
 struct Curve
@@ -487,6 +547,9 @@ evaluate(c::Curve, x) = c.a*x^3
             @test ForwardDiff.derivative(cost1, 1.1) ≈ ForwardDiff.derivative(cost2, 1.1) rtol = 1e-8
             @test allocations(get_filter(prob2, DirectionalMUKF; discretization), inputs[1], SVector{2}(y[1])) == 0
         end
+        # Arrays of dynamic size, also with a parameter that is not a number
+        probd = problem(model, [s.u], [s.q, s.y], [s.w]; split = true, static = false)
+        @test loglik(get_filter(probd, DirectionalMUKF), inputs, y) ≈ loglik(get_filter(prob2, DirectionalMUKF), inputs, y)
     end
 end
 

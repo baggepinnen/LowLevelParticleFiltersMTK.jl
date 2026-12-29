@@ -75,6 +75,33 @@ The discretization determines whether the directions (linear combinations of the
 - Use the default if accurate integration is important, e.g., for weakly damped systems with stiff nonlinear springs or long sample intervals.
 - Use `SeeToDee.StrangSplitting` if it is sufficiently accurate for the chosen sample interval. It requires fewer calculations per step, since no Jacobian is computed. `SeeToDee.ExponentialEuler` requires even fewer calculations, but is often not sufficiently accurate.
 
+### Stability and accuracy of the split
+`StrangSplitting` and `ExponentialEuler` integrate the linear part exactly, but the nonlinear part ``φ`` by an explicit method. A term of ``φ`` with a time constant that is short compared to the sample interval results in inaccurate or unstable discrete-time dynamics, also if the model is stable. The division is determined by the form of the equations, and the following linear terms are included in ``φ``:
+- Terms computed by a registered function of the state, such as `resistance(motor, i)*i`, since no assumption is made about the function.
+- Products of a state variable and a function of an input or time, such as a decay rate that depends on the position of a valve, if `input_dependent_A = false`.
+
+Compare one step of the discrete-time dynamics, `kf.dynamics(x, u, p, t, w)`, to that of an accurate integrator, such as `prob.f` for `Rk4` with a small step size, for representative states and inputs. If the difference is not small compared to the standard deviation of the dynamics noise, the alternatives are
+- the default discretization, with an integrator that is accurate for the sample interval, e.g., `SeeToDee.Rk4(f, Ts; supersample)`,
+- `input_dependent_A = true`, if the decay rate depends on an input,
+- the argument `nominal`, which includes the linearization of ``φ`` at a nominal point in the linear part, and
+- to write the linear term explicitly in the model, e.g., `R*i + f(i)` with a parameter `R`.
+
+The example below has a time constant that is one tenth of the sample interval.
+```@example DIRECTIONAL
+decay(x) = 10x + 0.1sin(x)
+@register_symbolic decay(x)
+@variables z(t)=1 r(t) n(t) yz(t)
+@named stiff = System([D(z) ~ r - decay(z) + n, yz ~ z], t)
+cs = complete(stiff)
+prob_stiff = StateEstimationProblem(stiff, [cs.r], [cs.yz]; disturbance_inputs = [cs.n], Ts = 1.0,
+    df = SimpleMvNormal(SA[0.01;;]), dg = SimpleMvNormal(SA[0.01;;]),
+    discretization = (f, Ts, x_inds, alg_inds, nu) -> SeeToDee.Rk4(f, Ts; supersample = 20))
+step(; kwargs...) = get_filter(prob_stiff, DirectionalMUKF; discretization = SeeToDee.StrangSplitting, kwargs...).dynamics(SA[1.0], SA[1.0], prob_stiff.p, 0.0, SA[0.0])
+(accurate = prob_stiff.f(SA[1.0], SA[1.0], prob_stiff.p, 0.0), split = step(), split_nominal = step(nominal = (x = SA[0.5], u = SA[1.0])))
+```
+
+### Estimated directions
+
 The function [`estimate_nonlinear_directions`](https://baggepinnen.github.io/LowLevelParticleFilters.jl/dev/api/) of LowLevelParticleFilters computes the most significant directions of the discrete-time dynamics, and the significance of each, from the solution of a filter. Here, we use the solution of the `UnscentedKalmanFilter`. The solution of a `DirectionalMUKF` with the default discretization can also be used. The solution of an `ExtendedKalmanFilter` is not suitable, since the resulting directions do not include the disturbance inputs.
 ```@example DIRECTIONAL
 estimate = estimate_nonlinear_directions(forward_trajectory(filters.ukf, u, y))
@@ -82,7 +109,7 @@ estimate.neglected
 ```
 Element `r` is the part of the nonlinearity that is neglected if the `r` most significant directions are used. If the value for the number of directions given by `nonlinear_dimensions` is not small, use a shorter sample interval or additional directions. In this example, two directions are sufficient. The value refers to the estimated directions, which may differ from the default ones. To verify the default directions, compare the result to that of a filter with the estimated directions.
 
-The estimated directions are passed to the filter using the argument `V`. This makes it possible to use more directions than the default, or fewer, if some of the nonlinearities are insignificant for the uncertainty at hand. The number of directions is determined by the argument `tol` or `nxn` of `estimate_nonlinear_directions`.
+The estimated directions are passed to the filter using the argument `V`, which can also be a function `V(x, u, p, t)` or be combined with the argument `discretization`. This makes it possible to use more directions than the default, or fewer, if some of the nonlinearities are insignificant for the uncertainty at hand. The number of directions is determined by the argument `tol` or `nxn` of `estimate_nonlinear_directions`.
 ```@example DIRECTIONAL
 kf = get_filter(prob, DirectionalMUKF; estimate.V)
 sol = forward_trajectory(kf, u, y)

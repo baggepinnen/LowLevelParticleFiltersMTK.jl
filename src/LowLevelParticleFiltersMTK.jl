@@ -116,7 +116,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     x_inds = findall(ModelingToolkit.isdiffeq, equations(iosys))
     a_inds = findall(!ModelingToolkit.isdiffeq, equations(iosys))
 
-    f_cont = FCont(f[1].f_oop, f_aug[1].f_oop)
+    f_cont = FCont((DynamicArrayFunction(g[1].f_oop, g[1].f_iip, (nx,)) for g in (f, f_aug))...)
 
 
     static_R2 = ny > 0 && hasproperty(dg, :Σ) && parent(dg.Σ) isa StaticArray # The parent of, e.g., Diagonal is the array of its elements
@@ -205,7 +205,7 @@ function StateEstimationProblem(model, inputs, outputs; disturbance_inputs, disc
     names = SignalNames(x = string.(x_sym), u = string.(inputs), y = string.(outputs), name = "")
 
     prob = StateEstimationProblem(model, iosys, inputs, outputs, disturbance_inputs, x_sym, nx, nu, ny, nw, na, x_inds, a_inds, f_disc, f_cont, g, ps, p, df, dg, d0, Ts, names)
-    check_initial_values(f_cont.fa, prob, "dynamics") # Includes the terms that are zero without disturbances
+    check_initial_values(f_cont.fa.f_oop, prob, "dynamics") # Includes the terms that are zero without disturbances
     check_initial_values(g.f, prob, "outputs")
     prob
 end
@@ -251,8 +251,10 @@ struct FCont{F,FA}
     f::F
     fa::FA
 end
-(f::FCont)(x,u,p,t) = f.f(x,u,p,t)
-(f::FCont)(x,u,p,t,w) = f.fa(x,u,p,t,w)
+(f::FCont)(x,u,p,t) = f.f.f_oop(x,u,p,t)
+(f::FCont)(x,u,p,t,w) = f.fa.f_oop(x,u,p,t,w)
+(f::FCont)(x::Vector,u,p,t) = f.f(x,u,p,t)
+(f::FCont)(x::Vector,u,p,t,w) = f.fa(x,u,p,t,w)
 
 
 # ==============================================================================
