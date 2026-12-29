@@ -499,15 +499,6 @@ end
 end
 
 @testset "unsupported models" begin
-    @component function Algebraic(; name)
-        vars = @variables x(t)=1 z(t) u(t)=0 w(t) y(t)
-        System([D(x) ~ -z + u + w, 0 ~ z^3 + z - x, y ~ x], t, vars, []; name, guesses = [z => 0.5])
-    end
-    @named algebraic = Algebraic()
-    als = complete(algebraic)
-    proba = problem(algebraic, [als.u], [als.y], [als.w])
-    @test_throws UnsupportedModelError get_filter(proba, DirectionalMUKF)
-    @test_throws "algebraic equation" partially_linear_model(proba)
     # An unsupported parameter object does not affect the original problem
     fresh = problem(masses, [sys.u], [sys.y], [sys.w])
     @test_throws UnsupportedModelError partially_linear_model(remake(fresh; p = (; k = 1.0)))

@@ -267,6 +267,7 @@ end
 @testset "DirectionalMUKF" begin
     @info "Testing DirectionalMUKF"
     include("test_directional.jl")
+    include("test_directional_dae.jl")
 end
 
 @testset "remake and parameter estimation" begin
