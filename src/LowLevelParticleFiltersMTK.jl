@@ -1046,10 +1046,11 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     build(M) = isempty(M) ? Returns(static ? zeros(SMatrix{size(M)...}) : zeros(size(M))) : split ? generate_function(iosys, M, (x_sym,), inputs, ps, t; static) : Symbolics.build_function(M, x_sym, inputs, ps, t; force_SA, expression)[1]
     # A constant matrix, evaluated at the initial state and the parameters if it depends on these
     depends_on_state = depends_on(Symbolics.SymbolicT[Symbolics.unwrap(xi) for xi in x_sym])
-    depends_on_signals = depends_on(Symbolics.SymbolicT[Symbolics.unwrap(ui) for ui in [inputs; t]])
+    depends_on_inputs = depends_on(Symbolics.SymbolicT[Symbolics.unwrap(ui) for ui in inputs])
     function evaluate(M, name)
         has_vars(M) || return really_unwrap.(M)
-        any(depends_on_signals, M) && throw(ArgumentError("The matrix $name depends on the inputs or time, which requires `parametric$name = true`, $name = $M"))
+        time_varying = any(e -> _isin(Symbolics.unwrap(t), ModelingToolkit.get_variables(e)), M) # The variable x(t) is not a function of t in this sense
+        (time_varying || any(depends_on_inputs, M)) && throw(ArgumentError("The matrix $name depends on the inputs or time, which requires `parametric$name = true`, $name = $M"))
         any(depends_on_state, M) && @warn "The matrix $name depends on the state, and is evaluated at the initial state. Use `parametric$name = true` to obtain a function." M
         build(M)(x0, zeros(SVector{nu}), p, 0.0)
     end
