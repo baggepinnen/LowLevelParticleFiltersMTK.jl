@@ -103,6 +103,19 @@ plot!(fsole.t, reduce(hcat, x)')
         end
     end
 
+    # Matrices that are not parametric are evaluated at the initial values. A and B are then those of the continuous-time system
+    (; kf, x_sym) = KalmanFilter(complete(linear), [u], [y]; disturbance_inputs = [w], R1, R2, Ts, pmap = [a => 5], x0map = [x => 7, z => 0])
+    order = [findfirst(isequal(v), x_sym) for v in (x, z)]
+    @test kf.A[order, order] ≈ [-5 1; 0 -3]
+    @test kf.B[order, :] ≈ [3; 0;;]
+    @test kf.C[:, order] ≈ [7 0]
+    @test kf.D ≈ [3;;]
+    @test kf.R1[order, order] ≈ [2; 5;;]*R1*[2 5]
+    @test kf.R2 ≈ R2 + 25*R1
+    @named nonlinear = System([D(x) ~ -a*x^2 + u + w, y ~ x], t, [x, u, w, y], [a])
+    (; kf) = @test_logs (:warn, r"matrix A depends on the state") match_mode=:any KalmanFilter(complete(nonlinear), [u], [y]; disturbance_inputs = [w], R1, R2, Ts, x0map = [x => 7])
+    @test kf.A ≈ [-28;;]
+
     # Elements of an array as inputs, and an initial state that is determined by an initialization equation
     @variables q(t) (v(t))[1:2]
     @named arrays = System([D(q) ~ -a*q + v[2] + w, y ~ v[1]*Initial(q)*q], t, [q; collect(v); w; y], [a, Initial(q)]; initialization_eqs = [q ~ 7])

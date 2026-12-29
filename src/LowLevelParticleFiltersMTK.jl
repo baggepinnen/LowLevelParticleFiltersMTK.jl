@@ -821,12 +821,27 @@ end
 ## Linear systems
 # ==============================================================================
 """
-    kf, x_sym, ps, iosys, mats, prob = KalmanFilter(model::System, inputs, outputs; disturbance_inputs, Ts, R1, R2, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=true, discretize = true, parametric = false, kwargs...)
+    kf, x_sym, ps, iosys, mats, prob = KalmanFilter(model::System, inputs, outputs; disturbance_inputs, Ts, R1, R2, x0map=[], pmap=[], σ0 = 1e-4, init=false, static=true, split = true, simplify=true, discretize = true, parametricA = false, parametricB = false, parametricC = false, parametricD = false, parametricR1 = false, parametricR2 = false, kwargs...)
 
-Construct a Kalman filter for a linear MTK ODESystem. No check is performed to verify that the system is truly linear, if it is nonlinear, it will be linearized.
+Construct a Kalman filter for a linear MTK ODESystem. No check is performed to verify that the system is truly linear. If it is nonlinear, the matrices of the filter are those of the linearization, without the constant terms, and a warning is printed if a matrix that depends on the state, the inputs or time is evaluated at the initial values.
+
+# Discretization
+Each matrix is a function of `(x,u,p,t)` if the corresponding argument `parametricA`, `parametricB`, ... is `true`. Otherwise, it is a constant matrix, evaluated at the values in `x0map` and `pmap`, and at `t = 0`. *Constant matrices `A` and `B` are always those of the continuous-time system*, also if `discretize = true`. They are stored for use in user code, e.g., for discretization with a different sample interval in each time step. The matrices of the filter are
+
+| `discretize` | `parametricA` | `parametricB` | `kf.A` | `kf.B` |
+|:-------------|:--------------|:--------------|:-------|:-------|
+| `true`  | `true`  | `true`  | discrete-time function   | discrete-time function |
+| `true`  | `true`  | `false` | discrete-time function   | continuous-time matrix |
+| `true`  | `false` | `true`  | continuous-time matrix   | discrete-time function |
+| `true`  | `false` | `false` | continuous-time matrix   | continuous-time matrix |
+| `false` | any     | any     | continuous-time function or matrix | continuous-time function or matrix |
+
+The filter can be used without further processing only if both `A` and `B` are discrete-time functions, i.e., with `parametricA = true, parametricB = true, discretize = true`. In all other cases, the user must discretize the continuous-time matrices before filtering. For a system without inputs, `B` is empty and `parametricA = true` is sufficient.
+
+The covariance matrix of the dynamics noise is ``B_w R_1 B_w^T``, where ``B_w`` is the input matrix of the disturbance inputs in continuous time, for all values of `discretize`. This differs from [`get_filter`](@ref), where ``B_w`` refers to the discretized dynamics.
 
 ## Returns:
-- `kf`: A Kalman filter. If `parametric=true`, the `A,B,C,D,R1,R2` fields are all functions of `(x,u,p,t)`, otherwise they are matrices that are evaluated at the `x0map, pmap` values.
+- `kf`: A Kalman filter, see "Discretization" above for the contents of the fields `A` and `B`.
 - `x_sym`: The symbolic state variables of the system.
 - `ps`: The symbolic parameters of the system.
 - `iosys`: The simplified MTK `System`
@@ -848,14 +863,14 @@ Construct a Kalman filter for a linear MTK ODESystem. No check is performed to v
 - `static`: If `true`, static arrays are used for the state and covariance matrix. This can improve performance for small systems.
 - `split`: Passed to `mtkcompile`, see the documentation there. If `true` (default), the parameter object `p` is of type `ModelingToolkit.MTKParameters`, which is required if the matrices depend on the initial value of a variable, `Initial(x)`. If `false`, it is a tuple or a vector.
 - `simplify`: Passed to `mtkcompile`, see the documentation there.
-- `discretize`: If `true`, the system is discretized using zero-order hold. If `false`, matrices/functions are generated for the continuous-time system, in which case the user must handle discretization themselves (filtering with a continuous-time system without discretization will yield nonsensical results).
-- `parametric_A`: If `true`, the `A` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametric_B`: If `true`, the `B` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametric_C`: If `true`, the `C` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametric_D`: If `true`, the `D` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametric_R1`: If `true`, the `R1` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `parametric_R2`: If `true`, the `R2` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
-- `tuplify`: If `true`, the parameter vector `p` is returned as a tuple instead of an array. This can improve performance for filters with a small number of parameters of heterogeneous types.
+- `discretize`: If `true`, the functions `A` and `B` represent the system discretized using zero-order hold. If `false`, they represent the continuous-time system. The option has no effect on constant matrices, see "Discretization" above.
+- `parametricA`: If `true`, the `A` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
+- `parametricB`: If `true`, the `B` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
+- `parametricC`: If `true`, the `C` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
+- `parametricD`: If `true`, the `D` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
+- `parametricR1`: If `true`, the `R1` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
+- `parametricR2`: If `true`, the `R2` field of the returned filter is a function of `(x,u,p,t)`, otherwise it is a matrix that is evaluated at the `x0map, pmap` values.
+- `tuplify`: Only used if `split = false`. If `true`, the parameter vector `p` is returned as a tuple instead of an array. This can improve performance for filters with a small number of parameters of heterogeneous types.
 - `warn_initialize_determined`: Passed on to the internal `InitializationProblem` construction, see [`StateEstimationProblem`](@ref).
 - `kwargs`: Additional keyword arguments passed to `mtkcompile`.
 """
@@ -898,19 +913,6 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     if !split && any(M -> _contains_operation(op -> op isa ModelingToolkit.Initial, M), mats)
         throw(ArgumentError("The matrices depend on the initial value of a variable, `Initial(x)`, which requires `split = true`."))
     end
-    constantA = !has_vars(A)
-    constantB = !has_vars(B)
-    constantC = !has_vars(C)
-    constantD = !has_vars(D)
-    constantBw = !has_vars(Bw)
-    constantDw = !has_vars(Dw)
-    parametricA || constantA || error("parametricA=false but A depends on (x,u,p,t), A = $(A)")
-    parametricB || constantB || error("parametricB=false but B depends on (x,u,p,t), B = $(B)")
-    parametricC || constantC || error("parametricC=false but C depends on (x,u,p,t), C = $(C)")
-    parametricD || constantD || error("parametricD=false but D depends on (x,u,p,t), D = $(D)")
-    parametricR1 || constantBw || error("parametricR1=false but Bw depends on (x,u,p,t), Bw = $(Bw)")
-    parametricR2 || constantDw || error("parametricR2=false but Dw depends on (x,u,p,t), Dw = $(Dw)")
-
     nx = length(x_sym)
     ny = length(outputs)
     nu = length(inputs)
@@ -986,6 +988,14 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
     build(M) = isempty(M) ? Returns(static ? zeros(SMatrix{size(M)...}) : zeros(size(M))) : split ? generate_function(iosys, M, (x_sym,), inputs, ps, t; static) : Symbolics.build_function(M, x_sym, inputs, ps, t; force_SA, expression)[1]
     Afun = build(A)
     Bfun = build(B)
+    # A constant matrix, evaluated at the initial values if it depends on variables or parameters
+    u0 = [Float64(Symbolics.value(op[ui])) for ui in inputs]
+    signals = depends_on(Symbolics.SymbolicT[Symbolics.unwrap.(x_sym); Symbolics.unwrap.(inputs); Symbolics.unwrap(t)])
+    function evaluate(M, name)
+        has_vars(M) || return really_unwrap.(M)
+        any(signals, Symbolics.unwrap.(M)) && @warn "The matrix $name depends on the state, the inputs or time, and is evaluated at the initial values. Use `parametric$name = true` to obtain a function." M
+        build(M)(x0, u0, p, 0.0)
+    end
     # Build a function that returns the augmented continuous-time matrix [A B; 0 0]
     # numerically; the matrix exponential is then taken at runtime on the numeric matrix.
     # (Calling Base.exp on a Matrix{Num} dispatches to LinearAlgebra's matrix exponential,
@@ -1007,7 +1017,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
             A = Afun
         end
     else
-        A = really_unwrap.(A)
+        A = evaluate(A, "A")
     end
     if parametricB
         if discretize
@@ -1019,19 +1029,19 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
             B = Bfun
         end
     else
-        B = really_unwrap.(B)
+        B = evaluate(B, "B")
     end
     if parametricC
         Cfun = build(C)
         C = Cfun
     else
-        C = really_unwrap.(C)
+        C = evaluate(C, "C")
     end
     if parametricD
         Dfun = build(D)
         D = Dfun
     else
-        D = really_unwrap.(D)
+        D = evaluate(D, "D")
     end
     Rw = R1 # The covariance matrix of the disturbance inputs
     if parametricR1
@@ -1041,7 +1051,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
             Bwi * Rw * Bwi'
         end
     else
-        Bw = really_unwrap.(Bw)
+        Bw = evaluate(Bw, "R1")
         R1 = Bw * Rw * Bw'
     end
     if parametricR2
@@ -1053,7 +1063,7 @@ function LowLevelParticleFilters.KalmanFilter(model::System, inputs, outputs; di
             end
         end
     else
-        Dw = really_unwrap.(Dw)
+        Dw = evaluate(Dw, "R2")
         if !iszero(Dw)
             R2 = R2 + Dw * Rw * Dw'
         end
