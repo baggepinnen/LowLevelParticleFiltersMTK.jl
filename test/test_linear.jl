@@ -116,7 +116,7 @@ plot!(fsole.t, reduce(hcat, x)')
     (; kf) = @test_logs (:warn, r"matrix A depends on the state") match_mode=:any KalmanFilter(complete(nonlinear), [u], [y]; disturbance_inputs = [w], R1, R2, Ts, x0map = [x => 7])
     @test kf.A ≈ [-28;;]
     for c in (u, t)
-        @named varying = System([D(x) ~ -c*x + w, y ~ x], t, [x, u, w, y], [])
+        @named varying = System([D(x) ~ -c*x + u + w, y ~ x], t, [x, u, w, y], [])
         @test_throws "requires `parametricA = true`" KalmanFilter(complete(varying), [u], [y]; disturbance_inputs = [w], R1, R2, Ts)
     end
 
