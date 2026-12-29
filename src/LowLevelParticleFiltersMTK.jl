@@ -541,9 +541,46 @@ function get_filter(prob::StateEstimationProblem, ::Type{ExtendedKalmanFilter}; 
     ExtendedKalmanFilter(prob.f, prob.g, R1, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "EKF"), kwargs...)
 end
 
+# C and D if the outputs are equal to C*x + D*u, where C and D depend on parameters only, otherwise nothing. Matrices that contain
+# parameters are functions of (x, u, p, t)
+function linear_output_matrices(prob)
+    y = check_outputs(prob)
+    static = mean(prob.d0) isa StaticVector
+    @lock prob.structure.lock get!(prob.structure.models, (:linear_output_matrices, static)) do
+        prob.ny > 0 || return nothing
+        x, u = map(v -> Symbolics.SymbolicT[unwrap(vi) for vi in v], (prob.state, prob.inputs))
+        t = unwrap(ModelingToolkit.get_iv(prob.iosys))
+        signals = depends_on([u; t])
+        output_part = _affine_form(y, x, depends_on(x), signals)
+        output_part === nothing && return nothing
+        C, c = output_part
+        D = 0
+        if !isempty(u)
+            input_part = _affine_form(c, u, depends_on(u), signals)
+            input_part === nothing && return nothing
+            D, c = input_part
+        end
+        all(_is_zero, c) || return nothing
+        map((C, D)) do M
+            M isa Number && return M
+            values = SymbolicUtils.unwrap_const.(unwrap.(M))
+            if all(v -> v isa Real, values)
+                return static ? SMatrix{size(M)...}(float.(values)) : float.(values)
+            end
+            f = generate_function(prob.iosys, M, (), u, prob.ps, t; static)
+            (x, u, p, t) -> f(u, p, t)
+        end
+    end
+end
+
 function get_filter(prob::StateEstimationProblem, ::Type{UnscentedKalmanFilter}; p = prob.p, kwargs...)
     check_outputs(prob)
-    UnscentedKalmanFilter{false,false,true,false}(prob.f, prob.g, prob.df.Σ, prob.dg.Σ, prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "UKF"), kwargs...)
+    warn_algebraic_equations(prob, "UnscentedKalmanFilter")
+    # The options of the unscented measurement update have no effect with a LinearMeasurementModel
+    sigma_points = any(in((:innovation, :mean, :cov, :cross_cov, :ne, :static)), keys(kwargs))
+    matrices = sigma_points ? nothing : linear_output_matrices(prob)
+    noise = matrices === nothing ? (prob.g, prob.df.Σ, prob.dg.Σ) : (LinearMeasurementModel(matrices..., prob.dg.Σ; prob.ny), prob.df.Σ)
+    UnscentedKalmanFilter{false,false,true,false}(prob.f, noise..., prob.d0; prob.Ts, prob.nu, prob.ny, prob.nx, p = copy_work_arrays(p), names = SignalNames(prob.names, "UKF"), kwargs...)
 end
 
 """
