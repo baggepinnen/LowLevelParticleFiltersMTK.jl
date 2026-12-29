@@ -36,6 +36,9 @@ end
 
 _is_zero(e) = isequal(SymbolicUtils.unwrap_const(unwrap(e)), 0)
 
+# Initial(x) is a parameter, although it has the variable x as an argument
+_is_initial(e) = SymbolicUtils.iscall(e) && SymbolicUtils.operation(e) isa ModelingToolkit.Initial
+
 # Whether a predicate holds for any subexpression. The result is stored for each subexpression, since they may be shared
 struct AnySubexpression{F} <: Function
     predicate::F
@@ -47,7 +50,7 @@ function (s::AnySubexpression)(e)
     e isa AbstractArray && return any(s, e)
     e isa Symbolics.SymbolicT || return false
     get!(s.results, e) do
-        s.predicate(e) || SymbolicUtils.iscall(e) && any(s, SymbolicUtils.arguments(e))
+        s.predicate(e) || SymbolicUtils.iscall(e) && !_is_initial(e) && any(s, SymbolicUtils.arguments(e))
     end
 end
 
@@ -165,7 +168,8 @@ function _extract!(s, e, excluded, functions)
         term = Num(_solution(replace_affine!.(Ref(s), A), replace_affine!.(Ref(s), b))[i])
         return row, Num(0), functions === nothing ? term : variable!(functions, term)
     end
-    SymbolicUtils.symtype(e) <: Number || unsupported("The model contains a function of an array that depends on the state: $e.")
+    T = SymbolicUtils.symtype(e)
+    T <: Number || unsupported("The model contains a function of $(T <: AbstractArray ? "an array" : "a value of type $T") that depends on the state: $e.")
     affine = _affine_form([e], s.z, s.depends_on_z, excluded)
     affine === nothing || return vec(affine[1]), affine[2][1], Num(0)
     op, args = SymbolicUtils.operation(e), SymbolicUtils.arguments(e)
@@ -187,14 +191,27 @@ end
 
 _contains_operation(f, exprs) = any(AnySubexpression(e -> SymbolicUtils.iscall(e) && f(SymbolicUtils.operation(e))), exprs)
 
-function PartiallyLinearFunction(exprs, z, u, ps, t; static, input_dependent = false)
-    _contains_operation(op -> op isa SymbolicUtils.Operator, exprs) && unsupported("The model contains derivatives that have not been eliminated.")
+# Compile a function (args..., u, p, t) that evaluates the array ex of expressions
+function generate_function(iosys, ex, args, u, ps, t; static)
+    similarto = static ? SArray : Array
+    ModelingToolkit.is_split(iosys) || return Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto, cse = true)[1]
+    # The parameter object is of type MTKParameters, which consists of one buffer for each kind of parameter
+    buffers = ModelingToolkitBase.reorder_parameters(iosys, with_initial_parameters(iosys, ps))
+    p_start = length(args) + 2
+    f, _ = ModelingToolkitBase.build_function_wrapper(iosys, unwrap.(ex), map(a -> unwrap.(a), args)..., u, buffers..., t; p_start, p_end = p_start + length(buffers) - 1, output_type = similarto)
+    ModelingToolkitBase.eval_or_rgf(f)
+end
+
+function PartiallyLinearFunction(exprs, z, u, ps, t; iosys, static, input_dependent = false)
+    # Initial values are a part of the parameter object only if split = true
+    is_split = ModelingToolkit.is_split(iosys)
+    _contains_operation(op -> op isa SymbolicUtils.Operator && !(is_split && op isa ModelingToolkit.Initial), exprs) && unsupported("The model contains derivatives that have not been eliminated.")
     s = Extraction(z, depends_on(z), depends_on([u; t]), Definitions{Vector{Num}}(), Dict())
     functions = Definitions{Num}()
     parts = [extract!(s, e, input_dependent ? Returns(false) : s.depends_on_signals, functions) for e in exprs]
     M = Num[part[1][j] for part in parts, j in eachindex(z)]
     c = Num[part[2] for part in parts]
-    generate(ex, args...) = Symbolics.build_function(ex, args..., Num.(u), ps, t; expression = Val(false), similarto = static ? SArray : Array, cse = true)[1]
+    generate(ex, args...) = generate_function(iosys, ex, args, u, ps, t; static)
     D = nothing
     if isempty(functions.variables)
         input_matrix = _affine_form(c, u, depends_on(u), s.depends_on_signals)
@@ -215,7 +232,7 @@ function _substitute_observed(iosys, exprs)
     for (k, v) in ModelingToolkit.bindings(iosys)
         v === missing || SymbolicUtils.unwrap_const(unwrap(v)) === missing || (subs[unwrap(k)] = v)
     end
-    map(e -> unwrap(Symbolics.fixpoint_sub(e, subs)), exprs)
+    map(e -> unwrap(Symbolics.fixpoint_sub(e, subs, ModelingToolkit.Initial)), exprs) # The argument of Initial is not substituted
 end
 
 # The outputs as functions of the state, the inputs and the parameters. The filters do not support outputs that depend on the disturbance
@@ -242,7 +259,8 @@ where the matrices depend on parameters only. The result is stored in `prob` and
 If `input_dependent_A = true`, products of a state variable and a function of inputs or time are included in `A`, which is then a function of `(u, p, t)`. Otherwise, such products are included in `φ`.
 """
 function partially_linear_model(prob::StateEstimationProblem; input_dependent_A = false)
-    prob.p isa Union{Tuple,AbstractVector} && !ModelingToolkit.is_split(prob.iosys) || unsupported("The problem must be constructed with `split = false`, and the parameter object must be a tuple or a vector.")
+    P = ModelingToolkit.is_split(prob.iosys) ? ModelingToolkit.MTKParameters : Union{Tuple,AbstractVector}
+    prob.p isa P || unsupported("The parameter object must be of type $P, got $(typeof(prob.p)).")
     static = mean(prob.d0) isa StaticVector # The arrays of the filter are of the same type as those of the initial distribution
     result = @lock prob.structure.lock get!(prob.structure.models, (input_dependent_A, static)) do
         try
@@ -266,7 +284,7 @@ function _partially_linear_model(prob, input_dependent, static)
     results = Dict{Any,Any}()
     rhs = [replace_linear_solves(equations[xi], results) for xi in x]
     y = check_outputs(prob)
-    (; dynamics = PartiallyLinearFunction(rhs, [x; w], u, prob.ps, t; static, input_dependent), outputs = PartiallyLinearFunction(y, x, u, prob.ps, t; static))
+    (; dynamics = PartiallyLinearFunction(rhs, [x; w], u, prob.ps, t; iosys, static, input_dependent), outputs = PartiallyLinearFunction(y, x, u, prob.ps, t; iosys, static))
 end
 
 # The value and the partial derivatives of a matrix, which is a single matrix unless the elements are of type ForwardDiff.Dual

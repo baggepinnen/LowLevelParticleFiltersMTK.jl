@@ -442,6 +442,48 @@ end
     @test_throws ArgumentError get_filter(probb, DirectionalMUKF; input_dependent_A = true)
 end
 
+struct Curve
+    a::Float64
+end
+evaluate(c::Curve, x) = c.a*x^3
+@register_symbolic evaluate(c::Curve, x)
+@testset "split = true" begin
+    # The parameter curve is not a number, the model is otherwise equivalent to TwoMasses
+    @component function CurveMasses(; name)
+        pars = @parameters m=1.0 k=2.0 d=0.1 curve::Curve=Curve(4.0)
+        vars = @variables x1(t)=0 x2(t)=0 v1(t)=0 v2(t)=0 F(t) u(t)=0 w(t) y(t) q(t)
+        eqs = [
+            F ~ k*(x1 - x2) + evaluate(curve, x1 - x2)
+            D(x1) ~ v1
+            D(x2) ~ v2
+            m*D(v1) ~ -F - d*v1 + u + w
+            m*D(v2) ~ F - d*v2 - 2tanh(5v2)
+            y ~ x1 + 0.1u
+            q ~ F + v1
+        ]
+        System(eqs, t, vars, pars; name)
+    end
+    @named curves = CurveMasses()
+    cs = complete(curves)
+    prob1 = problem(masses, [sys.u], [sys.q, sys.y], [sys.w])
+    y = simulate(get_filter(prob1, UnscentedKalmanFilter), inputs)[3]
+    cost(prob, setter, discretization) = m -> loglik(get_filter(remake(prob; p = setter(m)), DirectionalMUKF; discretization), inputs, y)
+    for (model, s) in ((masses, sys), (curves, cs))
+        prob2 = problem(model, [s.u], [s.q, s.y], [s.w]; split = true)
+        check_structure(prob2)
+        @test isequal(only(LowLevelParticleFiltersMTK._substitute_observed(prob2.iosys, [Initial(s.F)])), Initial(s.F))
+        @test nonlinear_dimensions(prob2) == nonlinear_dimensions(prob1)
+        setter1 = m -> parameter_setter(prob1, [sys.m])([m])
+        setter2 = m -> ModelingToolkit.setp_oop(prob2.iosys, [s.m])(prob2.p, [m])
+        for discretization in (nothing, SeeToDee.StrangSplitting)
+            cost1, cost2 = cost(prob1, setter1, discretization), cost(prob2, setter2, discretization)
+            @test cost1(1.1) ≈ cost2(1.1) rtol = 1e-10
+            @test ForwardDiff.derivative(cost1, 1.1) ≈ ForwardDiff.derivative(cost2, 1.1) rtol = 1e-8
+            @test allocations(get_filter(prob2, DirectionalMUKF; discretization), inputs[1], SVector{2}(y[1])) == 0
+        end
+    end
+end
+
 @testset "unsupported models" begin
     @component function Algebraic(; name)
         vars = @variables x(t)=1 z(t) u(t)=0 w(t) y(t)
@@ -456,7 +498,6 @@ end
     fresh = problem(masses, [sys.u], [sys.y], [sys.w])
     @test_throws UnsupportedModelError partially_linear_model(remake(fresh; p = (; k = 1.0)))
     @test nonlinear_dimensions(fresh).dynamics == 2
-    @test_throws UnsupportedModelError get_filter(problem(masses, [sys.u], [sys.y], [sys.w]; split = true, init = true), DirectionalMUKF)
     # Elements of the state with an index that is a parameter, and functions of complete arrays
     @parameters i::Int=2
     @variables (r(t))[1:2]=ones(2) u(t)=0 w(t) y(t)
