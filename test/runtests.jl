@@ -110,6 +110,13 @@ plot!(solu, idxs=cmodel.y^2 + 0.1*sin(cmodel.u))
     # Results should be approximately equal regardless of array type
     @test fsole_static.xt[end] ≈ fsole_dynamic.xt[end]
     @test fsole_static.Rt[end] ≈ fsole_dynamic.Rt[end]
+
+    # The output function returns the same array type, and the EKF does not allocate with static arrays
+    @test prob_static.g(prob_static.d0.μ, SA[0.0], prob_static.p, 0.0) isa SVector
+    @test prob_dynamic.g(prob_dynamic.d0.μ, [0.0], prob_dynamic.p, 0.0) isa Vector
+    step!(kf, u, y, p) = (correct!(kf, u, y, p, 0.0); predict!(kf, u, p, 0.0); nothing)
+    allocations(kf, u, y, p) = (step!(kf, u, y, p); @allocated step!(kf, u, y, p))
+    @test allocations(ekf_static, SA[0.0], SA[0.0], ekf_static.p) == 0
 end
 
 @testset "DAE UKF" begin
